@@ -28,13 +28,13 @@ def test_pid_alive_checks_self_and_missing():
 
 
 def test_wait_for_teardown_times_out_when_container_remains():
-    with (
-        patch.object(down, "_descendant_pids", return_value=set()),
-        patch.object(down, "_pid_alive", return_value=False),
-        patch.object(down, "_running_airfield_containers", return_value={"airfield-run-123-abc"}),
-        patch.object(down, "_tmux_sessions", return_value=[]),
-        patch.object(down, "_tmux_server_exiting", return_value=False),
-    ):
+    # One `with` per line keeps this readable on Python 3.8, which has no
+    # parenthesized context managers.
+    with patch.object(down, "_descendant_pids", return_value=set()), \
+            patch.object(down, "_pid_alive", return_value=False), \
+            patch.object(down, "_running_airfield_containers", return_value={"airfield-run-123-abc"}), \
+            patch.object(down, "_tmux_sessions", return_value=[]), \
+            patch.object(down, "_tmux_server_exiting", return_value=False):
         ok, remaining = down._wait_for_teardown(
             ["demo"],
             set(),
@@ -51,14 +51,12 @@ def test_project_down_waits_for_teardown_and_reports(cli_runner, temp_workspace)
     (temp_workspace / "plans").mkdir(exist_ok=True)
     (temp_workspace / "plans" / "demo.yaml").write_text("name: demo\n", encoding="utf-8")
 
-    with (
-        patch.object(down, "_tmux_sessions", return_value=["demo"]),
-        patch.object(down, "_session_pane_pids", return_value={1234}),
-        patch.object(down, "_descendant_pids", return_value={1234}),
-        patch.object(down, "_running_airfield_containers", return_value={"airfield-run-1234-abc"}),
-        patch.object(down, "_kill_session", return_value=True) as m,
-        patch.object(down, "_wait_for_teardown", return_value=(True, [])) as w,
-    ):
+    with patch.object(down, "_tmux_sessions", return_value=["demo"]), \
+            patch.object(down, "_session_pane_pids", return_value={1234}), \
+            patch.object(down, "_descendant_pids", return_value={1234}), \
+            patch.object(down, "_running_airfield_containers", return_value={"airfield-run-1234-abc"}), \
+            patch.object(down, "_kill_session", return_value=True) as m, \
+            patch.object(down, "_wait_for_teardown", return_value=(True, [])) as w:
         result = cli_runner.invoke(app, ["project", "down", "demo"])
     assert result.exit_code == 0
     m.assert_called_once_with("demo")
