@@ -301,3 +301,16 @@ def test_pull_flag_position_is_unchanged(mocker, capsys, monkeypatch):
     i = cmd.index("--pull")
     assert cmd[i - 2] == "--platform" and cmd[i + 1] == "-t"
     assert not any(arg.startswith(("UID=", "GID=", "USERNAME=")) for arg in cmd)
+
+
+@pytest.mark.parametrize("cache_mounts", [True, False])
+def test_airfield_cli_installs_into_isolated_venv_with_ignore_installed_fallback(cache_mounts):
+    """Installing Airfield's CLI inside a venv prevents conflicts with
+    Debian-managed packages (e.g. python3-typing-extensions on Ubuntu 24.04)."""
+    dockerfile = _dockerfile_with([], cache_mounts_enabled=cache_mounts)
+
+    assert "python3-venv" in dockerfile
+    assert "python3 -m venv /opt/airfield/venv" in dockerfile
+    assert "/opt/airfield/venv/bin/python -m pip install" in dockerfile
+    assert "ln -sf /opt/airfield/venv/bin/airfield /usr/local/bin/airfield" in dockerfile
+    assert "--ignore-installed /opt/airfield/project" in dockerfile

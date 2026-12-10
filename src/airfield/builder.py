@@ -243,6 +243,7 @@ IMAGE_SCHEME = "2"
 #   by the early step is what makes it importable from there.
 AIRFIELD_PROJECT_DIR = "/opt/airfield/project"
 AIRFIELD_SRC_DIR = "/opt/airfield/src"
+AIRFIELD_VENV_DIR = "/opt/airfield/venv"
 IMAGE_DIST_VERSION = "0+image"
 
 # The oldest Python an image gets the `airfield` command on. The CLI itself
@@ -772,10 +773,10 @@ packages = []
             lines.append("RUN echo 'Acquire::ForceIPv4 \"true\";' > /etc/apt/apt.conf.d/99force-ipv4")
         
         # Optimized apt-get with BuildKit cache mounts.
-        # Keep this minimal: anything beyond pip/git belongs in dependency
+        # Keep this minimal: anything beyond pip/venv/git belongs in dependency
         # manifests so packages only pay for what they declare (python3-opencv
         # alone used to drag Qt/GStreamer into every image).
-        base_packages = ["python3-pip", "git"]
+        base_packages = ["python3-pip", "python3-venv", "git"]
         if self.ros_distro:
             base_packages.extend(ROS_DISTROS[self.ros_distro]["core_packages"])
         apt_install = self._apt_install_command(base_packages, cache_mounts_enabled=cache_mounts_enabled)
@@ -812,17 +813,29 @@ packages = []
         # Never install "airfield" from PyPI: that name belongs to an
         # unrelated third-party project.
         lines.append(f"COPY airfield/project {AIRFIELD_PROJECT_DIR}")
-        pip_install = "python3 -m pip install" if cache_mounts_enabled else "python3 -m pip install --no-cache-dir"
+        pip_flags = "" if cache_mounts_enabled else " --no-cache-dir"
         oldest = f"{AIRFIELD_MIN_PYTHON[0]}.{AIRFIELD_MIN_PYTHON[1]}"
+        venv_pip = f"{AIRFIELD_VENV_DIR}/bin/python -m pip install{pip_flags}"
+        sys_pip = f"python3 -m pip install{pip_flags}"
         lines.append(
             ("RUN --mount=type=cache,target=/root/.cache/pip \\\n    " if cache_mounts_enabled else "RUN ")
             # A base image with an older Python still gets its image, without
             # the `airfield` command in it (see AIRFIELD_MIN_PYTHON).
+            # Prefer an isolated venv so Airfield's CLI deps never collide with
+            # Debian-managed system packages (e.g. typing-extensions) or user packages.
             + f"if python3 -c 'import sys; sys.exit(sys.version_info < {AIRFIELD_MIN_PYTHON})'; then \\\n"
-            f"    ({pip_install} {AIRFIELD_PROJECT_DIR} || \\\n"
-            f"    {pip_install} --break-system-packages {AIRFIELD_PROJECT_DIR}) && \\\n"
+            f"    if python3 -m venv {AIRFIELD_VENV_DIR} 2>/dev/null; then \\\n"
+            f"    {venv_pip} {AIRFIELD_PROJECT_DIR} && \\\n"
+            f"    site_dir=\"$({AIRFIELD_VENV_DIR}/bin/python -c 'import site; print(site.getsitepackages()[0])')\" && \\\n"
+            f"    mkdir -p \"$site_dir\" && echo {AIRFIELD_SRC_DIR} > \"$site_dir/airfield-src.pth\" && \\\n"
+            f"    ln -sf {AIRFIELD_VENV_DIR}/bin/airfield /usr/local/bin/airfield; \\\n"
+            "    else \\\n"
+            f"    rm -rf {AIRFIELD_VENV_DIR} && \\\n"
+            f"    ({sys_pip} --ignore-installed {AIRFIELD_PROJECT_DIR} || \\\n"
+            f"    {sys_pip} --break-system-packages --ignore-installed {AIRFIELD_PROJECT_DIR}) && \\\n"
             "    site_dir=\"$(python3 -c 'import site; print(site.getsitepackages()[0])')\" && \\\n"
             f"    mkdir -p \"$site_dir\" && echo {AIRFIELD_SRC_DIR} > \"$site_dir/airfield-src.pth\"; \\\n"
+            "    fi; \\\n"
             "    else \\\n"
             f"    echo \"[airfield] This base image has $(python3 -V 2>&1), older than the {oldest} the airfield command needs.\" && \\\n"
             "    echo \"[airfield] The command is left out of the image. Everything else is built as usual.\"; \\\n"
