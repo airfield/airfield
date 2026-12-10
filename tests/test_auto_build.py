@@ -107,12 +107,18 @@ def project_with_plans(temp_workspace):
 
 def _mock_down_subprocess(mocker, sessions):
     calls = []
+    sessions = list(sessions)
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         result = mocker.Mock(returncode=0, stdout="", stderr="")
         if cmd[:2] == ["tmux", "list-sessions"]:
             result.stdout = "\n".join(sessions) + "\n"
+        elif cmd[:2] == ["tmux", "kill-session"]:
+            # A killed session is gone, so `down` doesn't wait out its timeout.
+            name = cmd[-1].lstrip("=")
+            if name in sessions:
+                sessions.remove(name)
         elif cmd[:2] == ["docker", "ps"]:
             result.stdout = "abc123\ndef456\n"
         return result
@@ -126,7 +132,7 @@ def test_project_down_kills_only_plan_sessions(cli_runner, project_with_plans, m
     result = cli_runner.invoke(app, ["project", "down"])
     assert result.exit_code == 0
     kills = [c for c in calls if c[:2] == ["tmux", "kill-session"]]
-    assert kills == [["tmux", "kill-session", "-t", "teleop"]]
+    assert kills == [["tmux", "kill-session", "-t", "=teleop"]]
 
 
 def test_project_down_named_plan_and_prune(cli_runner, project_with_plans, mocker):
@@ -134,7 +140,7 @@ def test_project_down_named_plan_and_prune(cli_runner, project_with_plans, mocke
     result = cli_runner.invoke(app, ["project", "down", "navstack", "--prune"])
     assert result.exit_code == 0
     kills = [c for c in calls if c[:2] == ["tmux", "kill-session"]]
-    assert kills == [["tmux", "kill-session", "-t", "navstack"]]
+    assert kills == [["tmux", "kill-session", "-t", "=navstack"]]
     rms = [c for c in calls if c[:3] == ["docker", "rm", "-f"]]
     assert rms == [["docker", "rm", "-f", "abc123", "def456"]]
 
