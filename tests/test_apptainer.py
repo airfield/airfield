@@ -24,6 +24,7 @@ from airfield.runtime import (
     apptainer_images_dir,
     apptainer_latest_path,
     apptainer_sif_path,
+    detect_apptainer_build_restriction,
     detect_container_engine,
     is_apptainer_engine,
 )
@@ -364,3 +365,48 @@ def test_cli_lifecycle_commands_support_apptainer(tmp_path, cli_runner, monkeypa
     # hint check
     assert apptainer_build_restriction_hint("ERROR : Could not write info to setgroups: Permission denied") is not None
     assert apptainer_build_restriction_hint("some unrelated error") is None
+
+
+def test_detect_apptainer_build_restriction_apparmor_brace_expansion(tmp_path, monkeypatch):
+    from airfield import runtime
+
+    restrict = tmp_path / "restrict"
+    subuid = tmp_path / "subuid"
+    profile = tmp_path / "apptainer"
+    local_profile = tmp_path / "local_apptainer"
+
+    restrict.write_text("1\n", encoding="utf-8")
+    subuid.write_text("otheruser:100000:65536\n", encoding="utf-8")
+    profile.write_text(
+        "profile apptainer /usr/{bin/apptainer,libexec/apptainer/bin/starter{,-suid}} flags=(unconfined) {\n"
+        "  userns,\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    real_path = Path
+
+    def _fake_path(arg):
+        mapping = {
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns": restrict,
+            "/etc/subuid": subuid,
+            "/etc/apparmor.d/apptainer": profile,
+            "/etc/apparmor.d/local/apptainer": local_profile,
+        }
+        return mapping.get(arg, real_path(arg))
+
+    monkeypatch.setattr(runtime, "Path", _fake_path)
+    monkeypatch.setattr(
+        runtime.pwd,
+        "getpwuid",
+        lambda uid: pwd.struct_passwd(("tsoi", "x", 46911, 2046911, "", "/u/tsoi", "/bin/zsh")),
+    )
+    assert detect_apptainer_build_restriction() is None
+
+    profile.write_text(
+        "profile apptainer /usr/libexec/apptainer/bin/starter{,-suid} flags=(unconfined) {\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    msg = detect_apptainer_build_restriction()
+    assert msg is not None and "tsoi" in msg

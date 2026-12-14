@@ -127,7 +127,21 @@ def detect_apptainer_build_restriction() -> Optional[str]:
     try:
         if apparmor_profile.exists():
             content = apparmor_profile.read_text(encoding="utf-8", errors="replace")
-            if "/usr/bin/apptainer" in content:
+            # Match literal /usr/bin/apptainer or brace-expanded paths such as
+            # /usr/{bin/apptainer,libexec/apptainer/bin/starter{,-suid}}.
+            if (
+                "/usr/bin/apptainer" in content
+                or ("bin/apptainer" in content and "userns" in content)
+            ):
+                return None
+    except OSError:
+        pass
+
+    local_profile = Path("/etc/apparmor.d/local/apptainer")
+    try:
+        if local_profile.exists():
+            local_content = local_profile.read_text(encoding="utf-8", errors="replace")
+            if "userns" in local_content:
                 return None
     except OSError:
         pass
