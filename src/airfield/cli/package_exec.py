@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import posixpath
 import pwd
 import re
@@ -20,6 +21,14 @@ import yaml
 
 from airfield.config import AIRFIELD_CONFIG, AIRFIELD_LOCAL_CONFIG, _load_yaml, dependencies_dir, dependency_search_paths, find_project_root, packages_dir, require_package_root, is_arm_mac
 from airfield.ros_distros import SUPPORTED_ROS_DISTROS
+from airfield.runtime import (
+    apptainer_binary,
+    apptainer_images_dir,
+    apptainer_latest_path,
+    apptainer_sif_path,
+    detect_container_engine,
+    is_apptainer_engine,
+)
 
 # pydantic, the builder and the dependency resolver are imported inside the
 # functions that use them, so `airfield` starts, and answers <TAB>, without them.
@@ -45,7 +54,55 @@ def run_container_foreground(run_cmd: List[str]) -> int:
     arm64 macOS ``container`` runtime) falls through to an unchanged blocking run.
     Returns the child's exit code.
     """
-    if not run_cmd or run_cmd[0] != "docker":
+    if not run_cmd:
+        return subprocess.run(run_cmd).returncode
+
+    exe_name = Path(run_cmd[0]).name.lower()
+    if exe_name in {"apptainer", "singularity"}:
+        proc = subprocess.Popen(run_cmd)
+
+        def _stop_apptainer() -> None:
+            if proc.poll() is not None:
+                return
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=2.0)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            except ProcessLookupError:
+                return
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            except ProcessLookupError:
+                return
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+        def _on_term_apptainer(_signum, _frame) -> None:
+            _stop_apptainer()
+
+        previous_term = signal.signal(signal.SIGTERM, _on_term_apptainer)
+        previous_hup = signal.getsignal(signal.SIGHUP)
+        if previous_hup is not signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _on_term_apptainer)
+        try:
+            return proc.wait()
+        except KeyboardInterrupt:
+            _stop_apptainer()
+            return proc.wait()
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+            if previous_hup is not signal.SIG_IGN:
+                signal.signal(signal.SIGHUP, previous_hup)
+
+    if run_cmd[0] != "docker":
         return subprocess.run(run_cmd).returncode
 
     name = f"airfield-run-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -520,6 +577,58 @@ def _drop_older_tags(package_name: str, tag: str, registry: Optional[str]) -> No
         _docker("rmi", reference)
 
 
+def _reusable_apptainer_image(package_name: str, tag: str) -> Optional[str]:
+    sif = apptainer_sif_path(package_name, tag)
+    if sif.is_file():
+        return str(sif)
+    return None
+
+
+def _pull_shared_apptainer_image(remote: str, package_name: str, tag: str) -> Optional[str]:
+    target_sif = apptainer_sif_path(package_name, tag)
+    target_sif.parent.mkdir(parents=True, exist_ok=True)
+    tmp_sif = target_sif.with_suffix(".tmp.sif")
+    if tmp_sif.exists():
+        tmp_sif.unlink()
+
+    print(f"[airfield] looking for a shared image: {remote}", flush=True)
+    result = subprocess.run(
+        [apptainer_binary(), "pull", "--force", str(tmp_sif), f"docker://{remote}"],
+        check=False,
+    )
+    if result.returncode != 0:
+        if tmp_sif.exists():
+            tmp_sif.unlink()
+        print("[airfield] no shared image for this recipe (or the registry is out of reach); building it here.")
+        return None
+
+    os.replace(tmp_sif, target_sif)
+    latest_link = apptainer_latest_path(package_name)
+    if latest_link != target_sif:
+        if latest_link.exists() or latest_link.is_symlink():
+            latest_link.unlink()
+        latest_link.symlink_to(target_sif.name)
+    print(f"[airfield] using the shared image as {target_sif}")
+    return str(target_sif)
+
+
+def _drop_older_apptainer_sifs(package_name: str, tag: str) -> None:
+    images_dir = apptainer_images_dir(ensure=False)
+    if not images_dir.exists():
+        return
+    prefix = f"airfield-pkg-{package_name}_"
+    for path in images_dir.glob(f"{prefix}*.sif"):
+        stem = path.stem
+        if not stem.startswith(prefix):
+            continue
+        suffix = stem[len(prefix):]
+        if _FINGERPRINT_TAG.match(suffix) and suffix != tag:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
 def build_package_image(
     pkg_dir: Path,
     pkg: Package,
@@ -558,6 +667,38 @@ def build_package_image(
         if not success:
             raise typer.Exit(1)
         return image_name
+
+    if is_apptainer_engine():
+        if push:
+            print("Error: --push is only supported with the docker engine.")
+            raise typer.Exit(1)
+
+        tag = builder.fingerprint()
+        registry = image_registry(pkg_dir)
+        remote = f"{registry}:{pkg.name}-{tag}" if registry else None
+
+        image_path: Optional[str] = None
+        if not rebuild:
+            image_path = _reusable_apptainer_image(pkg.name, tag)
+            if image_path is not None:
+                print(f"[airfield] image is up to date: {image_path}")
+            elif remote is not None:
+                image_path = _pull_shared_apptainer_image(remote, pkg.name, tag)
+                if image_path is not None:
+                    _drop_older_apptainer_sifs(pkg.name, tag)
+
+        if image_path is None:
+            success, image_path = builder.build(
+                context_dir=pkg_dir,
+                show_all_output=show_all_output,
+                tag=tag,
+                labels={"airfield.tag": tag},
+                no_cache=rebuild,
+            )
+            if not success:
+                raise typer.Exit(1)
+            _drop_older_apptainer_sifs(pkg.name, tag)
+        return image_path
 
     tag = builder.fingerprint()
     local = f"airfield-pkg-{pkg.name}:{tag}"
@@ -694,10 +835,20 @@ def _validate_and_configure_host_dependencies(pkg: Package, deps: List[Dependenc
 
 
 def container_home() -> str:
-    """In-container HOME for the caller: ``/home/<login name>``. The image's
-    init script creates it when the container starts (see user_setup_args)."""
-    username = pwd.getpwuid(os.getuid()).pw_name
-    return f"/home/{username}"
+    """In-container HOME for the caller.
+
+    On Linux, matches the host account's ``pw_dir`` (e.g. ``/u/<user>`` on
+    networked lab home directories or ``/home/<user>``) so ``$HOME`` paths in
+    plans and ``.air`` mounts resolve identically inside the container. On
+    macOS, Linux containers do not share macOS ``/Users/<user>``, so
+    ``/home/<user>`` is used.
+    """
+    pw = pwd.getpwuid(os.getuid())
+    if platform.system() != "Darwin":
+        pw_dir = (pw.pw_dir or "").strip()
+        if pw_dir.startswith("/") and pw_dir != "/" and (os.getuid() == 0 or pw_dir != "/root"):
+            return pw_dir
+    return f"/home/{pw.pw_name}"
 
 
 def container_source_mount_path(package_name: str) -> str:
@@ -941,16 +1092,16 @@ def _container_engine_alias() -> str:
     if is_arm_mac():
         return "container"
     docker_path = shutil.which("docker")
-    if docker_path is None:
+    if docker_path is not None:
+        resolved = str(Path(docker_path).resolve()).lower()
+        if "podman" in resolved:
+            return "podman"
+        if "singularity" in resolved:
+            return "singularity"
+        if "apptainer" in resolved:
+            return "apptainer"
         return "docker"
-    resolved = str(Path(docker_path).resolve()).lower()
-    if "podman" in resolved:
-        return "podman"
-    if "singularity" in resolved:
-        return "singularity"
-    if "apptainer" in resolved:
-        return "apptainer"
-    return "docker"
+    return detect_container_engine()
 
 
 def _is_jetson() -> bool:
@@ -968,6 +1119,10 @@ def gpu_runtime_args() -> List[str]:
     if install_target != "gpu" and not _is_jetson():
         return []
 
+    engine = _container_engine_alias()
+    if engine in {"apptainer", "singularity"}:
+        return ["--nv"]
+
     # On Jetson/L4T, EGL and the Tegra GStreamer plugins (e.g. nvarguscamerasrc)
     # are only mounted into the container when the 'graphics'/'video'/'display'
     # driver capabilities are requested; 'compute,utility' alone leaves
@@ -978,7 +1133,6 @@ def gpu_runtime_args() -> List[str]:
         "-e", f"NVIDIA_DRIVER_CAPABILITIES={driver_caps}",
     ]
 
-    engine = _container_engine_alias()
     if engine == "docker":
         if _is_jetson():
             args.extend(["--runtime", "nvidia"])
@@ -1011,3 +1165,59 @@ def gpu_runtime_args() -> List[str]:
             args.extend(["--device", dev])
 
     return args
+
+
+def build_apptainer_exec_cmd(
+    image_name: str,
+    mount_args: List[str],
+    env_args: List[str],
+    workdir: str,
+    gpu_args: List[str],
+    container_cmd: List[str],
+    ephemeral_home: Path,
+    binary: Optional[str] = None,
+) -> List[str]:
+    """Build an ``apptainer exec`` command from Airfield mount/env/gpu arguments."""
+    cmd: List[str] = [
+        binary or apptainer_binary(),
+        "exec",
+        "--cleanenv",
+        "--writable-tmpfs",
+        "-H",
+        f"{ephemeral_home}:{container_home()}",
+    ]
+
+    i = 0
+    while i < len(mount_args):
+        flag = mount_args[i]
+        if flag in {"-v", "--volume"} and i + 1 < len(mount_args):
+            cmd.extend(["-B", mount_args[i + 1]])
+            i += 2
+        elif flag == "--device" and i + 1 < len(mount_args):
+            dev = mount_args[i + 1]
+            # Apptainer mounts host /dev automatically; only bind non-/dev paths explicitly.
+            if not dev.startswith("/dev/"):
+                cmd.extend(["-B", f"{dev}:{dev}"])
+            i += 2
+        elif flag == "--group-add" and i + 1 < len(mount_args):
+            # Apptainer already runs with the caller's host supplementary groups.
+            i += 2
+        else:
+            i += 1
+
+    i = 0
+    while i < len(env_args):
+        flag = env_args[i]
+        if flag in {"-e", "--env"} and i + 1 < len(env_args):
+            kv = env_args[i + 1]
+            if not kv.startswith("HOME="):
+                cmd.extend(["--env", kv])
+            i += 2
+        else:
+            i += 1
+
+    cmd.extend(["--pwd", workdir])
+    cmd.extend(gpu_args)
+    cmd.append(image_name)
+    cmd.extend(container_cmd)
+    return cmd

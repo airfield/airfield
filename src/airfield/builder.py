@@ -15,6 +15,13 @@ from airfield.models import Dependency, Package, ROS_DISTROS
 from airfield.build_progress import run_build_with_progress, with_plain_progress
 from airfield.docker_cache import get_cache_optimization_comment
 from airfield.config import GUIDE_DIR, is_arm_mac
+from airfield.runtime import (
+    apptainer_binary,
+    apptainer_build_restriction_hint,
+    apptainer_latest_path,
+    apptainer_sif_path,
+    is_apptainer_engine,
+)
 
 
 DOCKER_PLATFORMS = {
@@ -133,10 +140,52 @@ INIT_SCRIPT = """#!/bin/bash
 #       AIRFIELD_HOME                its home directory inside the container
 uid="${AIRFIELD_UID:-}"
 gid="${AIRFIELD_GID:-$uid}"
-if [ -z "$uid" ] || [ "$(id -u)" != "0" ]; then
-    # Started by hand, or the engine already runs the container unprivileged.
+if [ -z "$uid" ]; then
+    # Started by hand: run as is.
     exec "$@"
 fi
+
+link_or_copy() {
+    # $1: 1|0 (chown)   $2: copy|link   $3: source directory   $4...: names to leave out
+    do_chown="$1"; how="$2"; from="$3"; shift 3
+    [ -d "$from" ] || return 0
+    for item in "$from"/.[!.]* "$from"/*; do
+        [ -e "$item" ] || continue
+        name="${item##*/}"
+        for skip in "$@"; do [ "$name" = "$skip" ] && continue 2; done
+        if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then continue; fi
+        if [ "$how" = copy ]; then
+            if [ "$do_chown" = "1" ]; then
+                cp -a "$item" "$home/$name" && chown -R "$uid:$gid" "$home/$name"
+            else
+                cp -r "$item" "$home/$name" 2>/dev/null || continue
+            fi
+        else
+            if [ "$do_chown" = "1" ]; then
+                ln -s "$item" "$home/$name" && chown -h "$uid:$gid" "$home/$name"
+            else
+                ln -s "$item" "$home/$name" 2>/dev/null || continue
+            fi
+        fi
+    done
+}
+
+if [ "$(id -u)" != "0" ]; then
+    # Engine already runs the container unprivileged (e.g. Apptainer / Singularity).
+    # Populate $AIRFIELD_HOME with skel and build-home links when writable.
+    home="${AIRFIELD_HOME:-}"
+    if [ -n "$home" ] && { { [ -d "$home" ] && [ -w "$home" ]; } || mkdir -p "$home" 2>/dev/null; }; then
+        mkdir -p "$home/workspace/src" 2>/dev/null || true
+        link_or_copy 0 copy /opt/airfield-skel
+        link_or_copy 0 link /opt/airfield-home .cache .bashrc .profile .bash_logout
+        export HOME="$home"
+    fi
+    if [ -n "${AIRFIELD_USER:-}" ]; then
+        export USER="$AIRFIELD_USER" LOGNAME="$AIRFIELD_USER"
+    fi
+    exec "$@"
+fi
+
 user="${AIRFIELD_USER:-user$uid}"
 home="${AIRFIELD_HOME:-/home/$user}"
 
@@ -164,24 +213,8 @@ if [ "$uid" != "0" ]; then
 fi
 
 mkdir -p "$home/workspace/src" 2>/dev/null
-link_or_copy() {
-    # $1: copy|link   $2: source directory   $3...: names to leave out
-    how="$1"; from="$2"; shift 2
-    [ -d "$from" ] || return 0
-    for item in "$from"/.[!.]* "$from"/*; do
-        [ -e "$item" ] || continue
-        name="${item##*/}"
-        for skip in "$@"; do [ "$name" = "$skip" ] && continue 2; done
-        if [ -e "$home/$name" ] || [ -L "$home/$name" ]; then continue; fi
-        if [ "$how" = copy ]; then
-            cp -a "$item" "$home/$name" && chown -R "$uid:$gid" "$home/$name"
-        else
-            ln -s "$item" "$home/$name" && chown -h "$uid:$gid" "$home/$name"
-        fi
-    done
-}
-link_or_copy copy /opt/airfield-skel
-link_or_copy link /opt/airfield-home .cache .bashrc .profile .bash_logout
+link_or_copy 1 copy /opt/airfield-skel
+link_or_copy 1 link /opt/airfield-home .cache .bashrc .profile .bash_logout
 
 # Docker creates the directories leading to a mount as root. Hand the ones on
 # the way to Airfield's own mounts to the user, as the image used to ship
@@ -560,6 +593,8 @@ packages = []
     def _supports_cache_mounts(self) -> bool:
         if is_arm_mac():
             return True
+        if is_apptainer_engine():
+            return False
         # Manual override for troubleshooting/CI:
         # AIRFIELD_FORCE_DOCKER_CACHE_MOUNTS=1 -> enable
         # AIRFIELD_DISABLE_DOCKER_CACHE_MOUNTS=1 -> disable
@@ -578,7 +613,7 @@ packages = []
                 text=True,
                 check=False,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             return False
 
         version_text = f"{result.stdout}\n{result.stderr}".lower()
@@ -592,7 +627,7 @@ packages = []
                 text=True,
                 check=False,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             self._print_buildkit_hint("docker buildx was not found")
             return False
 
@@ -977,6 +1012,246 @@ packages = []
 
         return "\n".join(lines)
 
+    def _resolve_apptainer_arch(self) -> str:
+        arch = self.target_device.strip().lower()
+        return {
+            "arm64": "arm64",
+            "aarch64": "arm64",
+            "x86_64": "amd64",
+            "amd64": "amd64",
+        }.get(arch, "amd64")
+
+    def _apptainer_bootstrap(self) -> Tuple[str, str]:
+        base = self.base_image.strip()
+        for scheme in ("docker", "library", "shub", "oras", "localimage"):
+            prefix = f"{scheme}://"
+            if base.startswith(prefix):
+                return scheme, base[len(prefix):]
+        expanded = Path(base).expanduser()
+        if base.endswith(".sif") or expanded.is_file():
+            return "localimage", str(expanded)
+        return "docker", base
+
+    def generate_apptainer_def(self, labels: Optional[Dict[str, str]] = None) -> str:
+        """Generate an Apptainer definition file equivalent to generate_dockerfile()."""
+        bootstrap, from_ref = self._apptainer_bootstrap()
+        lines = [
+            f"Bootstrap: {bootstrap}",
+            f"From: {from_ref}",
+            "",
+            "%files",
+            f"    airfield/project {AIRFIELD_PROJECT_DIR}",
+            f"    airfield/src {AIRFIELD_SRC_DIR}",
+            "    airfield-init.sh /opt/airfield-init.sh",
+        ]
+        if self.ros_distro:
+            lines.append("    airfield-entry.sh /opt/airfield-entry.sh")
+        pip_check_mode = self._pip_check_mode()
+        if pip_check_mode != "off":
+            lines.append("    airfield-pip-check.sh /opt/airfield-pip-check.sh")
+
+        post: List[str] = [
+            "set -e",
+            "export DEBIAN_FRONTEND=noninteractive",
+        ]
+        if self.ros_distro:
+            post.append(f"export ROS_DISTRO={shlex.quote(self.ros_distro)}")
+
+        arg_values = {
+            "TORCH_INSTALL_TARGET": "cpu",
+            "TORCH_VERSION": "",
+            "TORCH_GPU_WHL_TAG": "cu121",
+        }
+        for arg_name, value, _ in self._build_args():
+            arg_values[arg_name] = value
+        for arg_name, value in arg_values.items():
+            post.append(f"export {arg_name}={shlex.quote(value)}")
+
+        base_packages = ["python3-pip", "python3-venv", "git"]
+        if self.ros_distro:
+            base_packages.extend(ROS_DISTROS[self.ros_distro]["core_packages"])
+        post.append(self._apt_install_command(base_packages, cache_mounts_enabled=False))
+
+        post.append(
+            "python3 -m pip install --break-system-packages --upgrade pip || "
+            "python3 -m pip install --upgrade pip || true"
+        )
+
+        oldest = f"{AIRFIELD_MIN_PYTHON[0]}.{AIRFIELD_MIN_PYTHON[1]}"
+        venv_pip = f"{AIRFIELD_VENV_DIR}/bin/python -m pip install --no-cache-dir"
+        sys_pip = "python3 -m pip install --no-cache-dir"
+        post.extend([
+            f"if python3 -c 'import sys; sys.exit(sys.version_info < {AIRFIELD_MIN_PYTHON})'; then",
+            f"    if python3 -m venv {AIRFIELD_VENV_DIR} 2>/dev/null; then",
+            f"        {venv_pip} {AIRFIELD_PROJECT_DIR}",
+            f"        site_dir=\"$({AIRFIELD_VENV_DIR}/bin/python -c 'import site; print(site.getsitepackages()[0])')\"",
+            "        mkdir -p \"$site_dir\"",
+            f"        echo {AIRFIELD_SRC_DIR} > \"$site_dir/airfield-src.pth\"",
+            f"        ln -sf {AIRFIELD_VENV_DIR}/bin/airfield /usr/local/bin/airfield",
+            "    else",
+            f"        rm -rf {AIRFIELD_VENV_DIR}",
+            f"        ({sys_pip} --ignore-installed {AIRFIELD_PROJECT_DIR} || {sys_pip} --break-system-packages --ignore-installed {AIRFIELD_PROJECT_DIR})",
+            "        site_dir=\"$(python3 -c 'import site; print(site.getsitepackages()[0])')\"",
+            "        mkdir -p \"$site_dir\"",
+            f"        echo {AIRFIELD_SRC_DIR} > \"$site_dir/airfield-src.pth\"",
+            "    fi",
+            "else",
+            f"    echo \"[airfield] This base image has $(python3 -V 2>&1), older than the {oldest} the airfield command needs.\"",
+            "    echo \"[airfield] The command is left out of the image. Everything else is built as usual.\"",
+            "fi",
+        ])
+
+        if pip_check_mode != "off":
+            post.append("chmod 755 /opt/airfield-pip-check.sh")
+            post.append(f"/opt/airfield-pip-check.sh baseline {PIP_BASELINE_PATH}")
+
+        apt_packages = self._batched_apt_packages()
+        if apt_packages:
+            post.append(self._apt_install_command(apt_packages, cache_mounts_enabled=False))
+
+        for dep in self.dependencies:
+            for cmd in dep.system:
+                post.append(cmd)
+
+        post.append("git config --system --add safe.directory '*'")
+
+        skel = f"mkdir -p {SKEL_DIR} && (cp -a /etc/skel/. {SKEL_DIR}/ 2>/dev/null || true)"
+        if self.ros_distro:
+            skel += (
+                f" && printf '%s\\n' 'source /opt/ros/$ROS_DISTRO/setup.bash' >> {SKEL_DIR}/.bashrc"
+                f" && printf '%s\\n' 'if [ -f $HOME/workspace/install/setup.bash ]; then source $HOME/workspace/install/setup.bash; fi' >> {SKEL_DIR}/.bashrc"
+                f" && printf '%s\\n' 'colcon_build() {{ mkdir -p log && colcon build \"$@\"; }}' >> {SKEL_DIR}/.bashrc"
+                f" && printf '%s\\n' 'source /opt/ros/$ROS_DISTRO/setup.bash' >> {SKEL_DIR}/.profile"
+                f" && printf '%s\\n' 'if [ -f $HOME/workspace/install/setup.bash ]; then source $HOME/workspace/install/setup.bash; fi' >> {SKEL_DIR}/.profile"
+            )
+        post.append(skel)
+
+        post.append(
+            f"(getent group {BUILD_UID} >/dev/null || groupadd -g {BUILD_UID} {BUILD_USER}) && "
+            f"(getent passwd {BUILD_UID} >/dev/null || "
+            f"useradd -u {BUILD_UID} -g {BUILD_UID} -d {BUILD_HOME} -M -s /bin/bash {BUILD_USER}) && "
+            f"mkdir -p {BUILD_HOME} && chown {BUILD_UID}:{BUILD_UID} {BUILD_HOME}"
+        )
+
+        pip_specs = self._batched_pip_specs()
+        user_cmds: List[str] = []
+        if pip_specs:
+            user_cmds.append(f"umask 0000 && {self._pip_install_command(pip_specs)}")
+        for dep in self.dependencies:
+            for cmd in dep.user:
+                user_cmds.append(f"umask 0000; {cmd}")
+        if pip_check_mode != "off":
+            user_cmds.append(f"/opt/airfield-pip-check.sh verify {PIP_BASELINE_PATH} {pip_check_mode}")
+
+        if user_cmds:
+            post.extend([
+                "run_as_build_user() {",
+                "    if command -v setpriv >/dev/null 2>&1; then",
+                f"        HOME={BUILD_HOME} USER={BUILD_USER} LOGNAME={BUILD_USER} setpriv --reuid {BUILD_UID} --regid {BUILD_UID} --clear-groups /bin/bash -c \"$1\"",
+                "    else",
+                f"        su -s /bin/bash {BUILD_USER} -c \"export HOME={BUILD_HOME}; $1\"",
+                "    fi",
+                "}",
+            ])
+            for cmd in user_cmds:
+                post.append(f"run_as_build_user {shlex.quote(cmd)}")
+
+        post.append("chmod 755 /opt/airfield-init.sh")
+        if self.ros_distro:
+            post.append("chmod 755 /opt/airfield-entry.sh")
+
+        lines.extend(["", "%post"])
+        lines.extend(f"    {line}" for line in post)
+
+        lines.extend([
+            "",
+            "%environment",
+            "    export DEBIAN_FRONTEND=noninteractive",
+            "    export IN_AIRFIELD_CONTAINER=1",
+        ])
+        if self.ros_distro:
+            lines.append(f"    export ROS_DISTRO={shlex.quote(self.ros_distro)}")
+
+        label_items: Dict[str, str] = {"airfield.package": self.package.name}
+        if labels:
+            label_items.update(labels)
+        lines.extend(["", "%labels"])
+        for key, value in sorted(label_items.items()):
+            lines.append(f"    {key} {value}")
+
+        return "\n".join(lines) + "\n"
+
+    def _build_apptainer(
+        self,
+        build_root: Path,
+        context_dir: Path,
+        tag: Optional[str] = None,
+        labels: Optional[Dict[str, str]] = None,
+        no_cache: bool = False,
+    ) -> Tuple[bool, str]:
+        del context_dir
+        binary = apptainer_binary()
+        effective_tag = tag or "latest"
+        target_sif = apptainer_sif_path(self.package.name, effective_tag)
+        target_sif.parent.mkdir(parents=True, exist_ok=True)
+        tmp_sif = target_sif.with_suffix(".tmp.sif")
+        if tmp_sif.exists():
+            tmp_sif.unlink()
+
+        def_content = self.generate_apptainer_def(labels=labels)
+        def_path = build_root / "Apptainer.def"
+        def_path.write_text(def_content, encoding="utf-8")
+
+        arch = self._resolve_apptainer_arch()
+        cmd = [
+            binary, "build", "--force",
+            "--arch", arch,
+            *(["--disable-cache"] if no_cache else []),
+            str(tmp_sif),
+            str(def_path),
+        ]
+
+        toggles = [
+            f"engine={binary}",
+            f"platform={self._resolve_docker_platform() or self.target_device}",
+            f"base_image={self.base_image}",
+            f"output={target_sif}",
+        ]
+        for docker_arg, value, env_name in self._build_args():
+            toggles.append(f"{docker_arg}={value} (from ${env_name})")
+        print(f"[airfield] build settings: {'  '.join(toggles)}")
+        self._print_inferred_notice()
+        print(f"Executing: {' '.join(cmd)}")
+        print("--- Apptainer.def ---")
+        print(def_content)
+        print("---------------------")
+        print("Container is building. This can take a few minutes...")
+
+        result = run_build_with_progress(
+            cmd=cmd,
+            cwd=str(build_root),
+            env=os.environ.copy(),
+            image_name=str(target_sif),
+        )
+        if result.returncode != 0:
+            if tmp_sif.exists():
+                tmp_sif.unlink()
+            combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+            self._explain_inferred_install_failure(combined)
+            hint = apptainer_build_restriction_hint(combined)
+            if hint:
+                print("")
+                print(hint)
+            return False, str(target_sif)
+
+        os.replace(tmp_sif, target_sif)
+        latest_link = apptainer_latest_path(self.package.name)
+        if latest_link != target_sif:
+            if latest_link.exists() or latest_link.is_symlink():
+                latest_link.unlink()
+            latest_link.symlink_to(target_sif.name)
+        return True, str(target_sif)
+
     def build(
         self,
         context_dir: Path,
@@ -999,7 +1274,6 @@ packages = []
 
         with tempfile.TemporaryDirectory() as td:
             build_root = Path(td)
-            cache_mounts_enabled = self._supports_cache_mounts()
             self._stage_airfield_source(build_root)
 
             # Always present in the build context; only COPY'd into ROS images
@@ -1018,6 +1292,16 @@ packages = []
                 print("[WARN] README: https://github.com/airfield/packages#readme")
                 print("[WARN] Command: airfield package dependencies upstream .")
 
+            if not is_arm_mac() and is_apptainer_engine():
+                return self._build_apptainer(
+                    build_root=build_root,
+                    context_dir=context_dir,
+                    tag=tag,
+                    labels=labels,
+                    no_cache=no_cache,
+                )
+
+            cache_mounts_enabled = self._supports_cache_mounts()
             dockerfile_content = self.generate_dockerfile(
                 cache_mounts_enabled=cache_mounts_enabled,
             )

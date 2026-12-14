@@ -6,7 +6,8 @@ from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 import typer
 
-from airfield.config import complete_plan_name, plan_names, require_project_root
+from airfield.config import complete_plan_name, is_arm_mac, plan_names, require_project_root
+from airfield.runtime import is_apptainer_engine
 
 
 def _tmux_sessions(tmux_cmd: Sequence[str] = ("tmux",)) -> List[str]:
@@ -113,6 +114,8 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _running_airfield_containers() -> Set[str]:
+    if not is_arm_mac() and is_apptainer_engine():
+        return set()
     try:
         result = subprocess.run(
             ["docker", "ps", "--filter", "name=airfield-run-", "--format", "{{.Names}}"],
@@ -120,7 +123,7 @@ def _running_airfield_containers() -> Set[str]:
             text=True,
             check=False,
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return set()
     if result.returncode != 0:
         return set()
@@ -216,6 +219,9 @@ def _wait_for_teardown(
 def _prune_containers() -> None:
     # airfield-run-* containers are explicitly named only for Docker runs
     # (see run_container_foreground). If Docker isn't installed, skip.
+    if not is_arm_mac() and is_apptainer_engine():
+        print("Apptainer runs foreground containers without daemon state; skipping airfield-run-* container prune.")
+        return
     try:
         result = subprocess.run(
             ["docker", "ps", "-aq", "--filter", "name=airfield-run-"],
@@ -223,7 +229,7 @@ def _prune_containers() -> None:
             text=True,
             check=False,
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         print("Docker not found; skipping airfield-run-* container prune.")
         return
 

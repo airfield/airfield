@@ -9,12 +9,19 @@ import typer
 from rich.console import Console
 
 from airfield.config import is_arm_mac
+from airfield.runtime import (
+    apptainer_binary,
+    detect_apptainer_build_restriction,
+    is_apptainer_engine,
+)
 
 console = Console()
 
 
 def _inside_container() -> bool:
     if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    if os.environ.get("APPTAINER_CONTAINER") or os.environ.get("SINGULARITY_CONTAINER"):
         return True
     container_env = os.environ.get("container", "").strip().lower()
     return bool(container_env)
@@ -120,6 +127,24 @@ def _check_container(auto_fix: bool) -> Tuple[str, str, Optional[str]]:
         return "fail", "Container system service", f"{message}. Try running: container system start"
 
     return "pass", "Container tool", f"available at {container_path}"
+
+
+
+def _check_apptainer() -> Tuple[str, str, Optional[str]]:
+    binary = apptainer_binary()
+    exe_path = shutil.which(binary)
+    if exe_path is None:
+        if _inside_container():
+            return "warn", "Container engine", f"{binary} not found in PATH inside container (skipping host engine check)"
+        return "fail", "Container engine", f"{binary} not found in PATH"
+
+    result = subprocess.run([exe_path, "--version"], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "").strip()
+        return "fail", "Container engine", f"{binary} at {exe_path} failed: {details or 'unknown error'}"
+
+    version = (result.stdout or result.stderr or "").strip().splitlines()[0]
+    return "pass", "Container engine", f"{version} at {exe_path}"
 
 
 def _check_docker() -> Tuple[str, str, Optional[str]]:
@@ -509,6 +534,11 @@ def run(
 
     if is_arm_mac():
         results.append(_check_container(auto_fix=fix))
+    elif is_apptainer_engine():
+        results.append(_check_apptainer())
+        restriction = detect_apptainer_build_restriction()
+        if restriction:
+            results.append(("warn", "Apptainer local build", restriction))
     else:
         results.append(_check_docker())
     results.append(_check_git())

@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 import pytest
 from typer.testing import CliRunner
@@ -26,6 +27,15 @@ def no_rosdep_table(monkeypatch):
 
     monkeypatch.setenv("AIRFIELD_ROSDEP_TABLE", "off")
     monkeypatch.setattr(rosdep_table, "_loaded", {})
+
+
+@pytest.fixture(autouse=True)
+def default_docker_engine_on_non_docker_hosts(monkeypatch, request):
+    """Existing Docker tests assume Docker on non-ARM-Mac hosts even when docker is absent."""
+    if "test_apptainer" in request.fspath.basename:
+        return
+    if shutil.which("docker") is None:
+        monkeypatch.setenv("AIRFIELD_CONTAINER_ENGINE", "docker")
 
 
 @pytest.fixture(autouse=True)

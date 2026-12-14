@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from airfield.config import AIRFIELD_CONFIG, is_arm_mac
+from airfield.runtime import apptainer_images_dir, is_apptainer_engine
 
 
 def cleanup_package_container_artifacts(package_root: Path) -> None:
@@ -14,6 +15,16 @@ def cleanup_package_container_artifacts(package_root: Path) -> None:
         return
 
     pkg = Package.load(manifest)
+    if not is_arm_mac() and is_apptainer_engine():
+        images_dir = apptainer_images_dir(ensure=False)
+        if images_dir.exists():
+            for sif in images_dir.glob(f"airfield-pkg-{pkg.name}_*.sif"):
+                try:
+                    sif.unlink()
+                except OSError:
+                    pass
+        return
+
     image_name = f"airfield-pkg-{pkg.name}:latest"
 
     engine = "container" if is_arm_mac() else "docker"
@@ -49,6 +60,8 @@ def cleanup_package_container_artifacts(package_root: Path) -> None:
 from typing import Optional
 
 def cleanup_all_airfield_containers(until: Optional[str] = None) -> int:
+    if not is_arm_mac() and is_apptainer_engine():
+        return 0
     if is_arm_mac():
         result = subprocess.run(
             ["container", "image", "list", "--format", "json"],
