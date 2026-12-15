@@ -1,8 +1,13 @@
+import tempfile
+from pathlib import Path
+
 import typer
 from rich.console import Console
 
 from airfield.config import is_arm_mac, is_arm64
+from airfield.runtime import is_apptainer_engine
 from airfield.cli.package_exec import (
+    build_apptainer_exec_cmd,
     build_package_image,
     container_workdir,
     docker_mount_args,
@@ -57,6 +62,19 @@ def run(
             image_name,
             *container_cmd,
         ]
+        returncode = run_container_foreground(run_cmd)
+    elif is_apptainer_engine():
+        with tempfile.TemporaryDirectory(prefix="airfield-home-") as tmp_home:
+            run_cmd = build_apptainer_exec_cmd(
+                image_name=image_name,
+                mount_args=mount_args,
+                env_args=entry_env_args,
+                workdir=container_workdir(pkg),
+                gpu_args=runtime_gpu_args,
+                container_cmd=container_cmd,
+                ephemeral_home=Path(tmp_home),
+            )
+            returncode = run_container_foreground(run_cmd)
     else:
         run_cmd = [
             "docker", "run", "-it", "--rm",
@@ -69,8 +87,7 @@ def run(
             image_name,
             *container_cmd,
         ]
-
-    returncode = run_container_foreground(run_cmd)
+        returncode = run_container_foreground(run_cmd)
     if returncode != 0:
         raise typer.Exit(returncode)
 

@@ -15,6 +15,7 @@ from airfield.config import (
     is_arm_mac,
     is_arm64,
 )
+from airfield.runtime import apptainer_images_dir, apptainer_latest_path, is_apptainer_engine
 from airfield.package_xml import PACKAGE_XML
 
 console = Console()
@@ -45,6 +46,20 @@ def _project_manifest_path(project_root: Path) -> Optional[Path]:
 
 
 def _docker_summary(image_name: str) -> Dict[str, Any]:
+    if not is_arm_mac() and is_apptainer_engine():
+        prefix = "airfield-pkg-"
+        pkg_name = (image_name[len(prefix):] if image_name.startswith(prefix) else image_name).rsplit(":", 1)[0]
+        latest = apptainer_latest_path(pkg_name)
+        images_dir = apptainer_images_dir(ensure=False)
+        image_exists = latest.exists() or (
+            images_dir.exists() and any(images_dir.glob(f"airfield-pkg-{pkg_name}_*.sif"))
+        )
+        return {
+            "docker_available": True,
+            "image_exists": image_exists,
+            "container_count": 0,
+        }
+
     engine = "container" if is_arm_mac() else "docker"
     try:
         image_result = subprocess.run(
@@ -70,7 +85,7 @@ def _docker_summary(image_name: str) -> Dict[str, Any]:
             "image_exists": image_exists,
             "container_count": container_count,
         }
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         return {
             "docker_available": False,
             "image_exists": False,
@@ -278,7 +293,7 @@ def _print_package_status(package_root: Path, project_root: Optional[Path], targ
         console.print(f"image_exists: {'yes' if docker['image_exists'] else 'no'}")
         console.print(f"containers_from_image: {docker['container_count']}")
     else:
-        engine_name = "container" if is_arm_mac() else "docker"
+        engine_name = "container" if is_arm_mac() else ("apptainer" if is_apptainer_engine() else "docker")
         console.print(f"{engine_name}: unavailable")
 
 

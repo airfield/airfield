@@ -13,6 +13,7 @@ from airfield import __version__
 from airfield.cli.docker_cleanup import cleanup_all_airfield_containers
 from airfield.cli.doctor import _install_completion, _shell_rc_path
 from airfield.config import is_arm_mac
+from airfield.runtime import apptainer_binary, detect_container_engine, is_apptainer_engine
 
 console = Console()
 
@@ -20,6 +21,28 @@ console = Console()
 def _prune_build_cache(until: Optional[str] = None, aggressive: bool = False) -> None:
     if is_arm_mac():
         console.print("[yellow]Apple's container tool does not support direct BuildKit builder prune; skipping BuildKit cache prune.[/yellow]")
+        return
+    if is_apptainer_engine():
+        binary = apptainer_binary()
+        try:
+            result = subprocess.run(
+                [binary, "cache", "clean", "--force"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            console.print(f"[yellow]{binary} not found; skipping Apptainer cache clean.[/yellow]")
+            raise typer.Exit(1)
+        if result.returncode != 0:
+            console.print("[red]Failed to clean Apptainer cache.[/red]")
+            details = (result.stderr or result.stdout or "").strip()
+            if details:
+                console.print(details)
+            raise typer.Exit(1)
+        console.print("[bold green]Cleaned Apptainer cache.[/bold green]")
+        if result.stdout:
+            console.print(result.stdout.strip())
         return
     try:
         cmd = ["docker", "builder", "prune", "-f"]
@@ -59,7 +82,7 @@ def run(
     try:
         removed = cleanup_all_airfield_containers(until=until)
     except FileNotFoundError:
-        engine_name = "container" if is_arm_mac() else "Docker"
+        engine_name = "container" if is_arm_mac() else detect_container_engine()
         console.print(f"[yellow]{engine_name} not found; skipping container cleanup.[/yellow]")
         raise typer.Exit(1)
 
@@ -432,6 +455,19 @@ def setup():
             console.print("[red]Error: Failed to start container system service.[/red]")
             raise typer.Exit(1)
         console.print("[bold green]Apple container tool is successfully configured and running.[/bold green]")
+    elif is_apptainer_engine():
+        binary = apptainer_binary()
+        console.print(f"[dim]Checking {binary} installation...[/dim]")
+        exe_path = shutil.which(binary)
+        if exe_path is None:
+            console.print(f"[yellow]{binary} is not found in PATH.[/yellow]")
+            raise typer.Exit(1)
+        result = subprocess.run([exe_path, "--version"], capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            console.print(f"[yellow]{binary} failed version check.[/yellow]")
+            raise typer.Exit(1)
+        version = (result.stdout or result.stderr or "").strip().splitlines()[0]
+        console.print(f"[bold green]{version} is available at {exe_path}.[/bold green]")
     else:
         console.print("[dim]Checking Docker installation...[/dim]")
         docker_path = shutil.which("docker")
