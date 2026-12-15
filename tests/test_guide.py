@@ -82,6 +82,7 @@ def test_guide_ships_in_the_wheel():
 def test_every_topic_is_a_page_the_script_copies():
     """The copies are made only by scripts/copy_guide.py, never by hand."""
     assert set(_copy_guide().PAGES.values()) == set(guide.TOPICS)
+    assert {topic: page for page, topic in _copy_guide().PAGES.items()} == guide.PAGES
     for topic in guide.TOPICS:
         assert guide.text(topic).startswith("<!-- Copied from https://airfield.io/docs/")
 
@@ -115,3 +116,14 @@ def test_copy_turns_a_docs_page_into_plain_markdown():
 def test_copy_refuses_what_plain_markdown_cannot_say(mdx):
     with pytest.raises(SystemExit):
         _copy_guide().to_markdown(mdx, "overview")
+
+
+@pytest.mark.parametrize("topic", sorted(guide.TOPICS))
+def test_without_the_copy_it_points_to_the_site(cli_runner, monkeypatch, tmp_path, topic):
+    """Container images leave the guide out, so there it must say where to read
+    it rather than fail with a traceback."""
+    monkeypatch.setattr(guide, "path", lambda t: tmp_path / f"{t}.md")
+    result = cli_runner.invoke(app, ["guide", topic])
+    assert result.exit_code == 1
+    assert "Traceback" not in result.output
+    assert f"https://airfield.io/docs/{guide.PAGES[topic]}/" in result.output

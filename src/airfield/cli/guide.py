@@ -14,9 +14,22 @@ TOPICS = {
     "dependencies": "how a dependency name is resolved, and how to write and share manifests",
 }
 
+# Topic -> its page on airfield.io, for when the copy isn't there to print.
+SITE = "https://airfield.io/docs"
+PAGES = {
+    "quick-start": "quick-start",
+    "reference": "reference",
+    "runtime": "runtime",
+    "dependencies": "manage-dependencies",
+}
+
+
+def path(topic: str) -> Path:
+    return Path(__file__).resolve().parent.parent / GUIDE_DIR / f"{topic}.md"
+
 
 def text(topic: str) -> str:
-    return (Path(__file__).resolve().parent.parent / GUIDE_DIR / f"{topic}.md").read_text(encoding="utf-8")
+    return path(topic).read_text(encoding="utf-8")
 
 
 def page(topic: str = "quick-start") -> str:
@@ -36,6 +49,16 @@ def run(
     """Print the Airfield guide, for people and coding agents."""
     if topic not in TOPICS:
         typer.echo(f"No guide topic '{topic}'. Topics: {', '.join(TOPICS)}.", err=True)
+        raise typer.Exit(1)
+    # Container images leave the guide out on purpose (see
+    # Builder._airfield_source_files): editing it must not give every image a
+    # new tag. Say so, instead of failing with a traceback.
+    if not path(topic).is_file():
+        typer.echo(
+            "This copy of Airfield doesn't include the guide (container images leave it out).\n"
+            f"Run `airfield guide {topic}` outside the container, or read it at {SITE}/{PAGES[topic]}/",
+            err=True,
+        )
         raise typer.Exit(1)
     # Plain Markdown, never rendered: agents need the exact commands, and
     # `airfield guide > guide.md` should save a file that reads the same.
