@@ -2,7 +2,7 @@ import typer
 from rich.console import Console
 from typer.core import TyperGroup
 
-from airfield.cli import build, dependencies_upstream, doctor, docker_cache_cmd, down, guide, liftoff, pkg_cmd, pkg_deinit, pkg_init, pkg_run, pkg_shell, proj_deinit, proj_init, run, status, subprojects, up
+from airfield.cli import build, dependencies_upstream, doctor, docker_cache_cmd, down, guide, host_run, liftoff, pkg_cmd, pkg_deinit, pkg_init, pkg_run, pkg_shell, proj_deinit, proj_init, run, status, subprojects, up
 from airfield.cli import tools_system
 from airfield.config import ensure_airfield_runtime_dirs, find_package_root, find_project_root
 
@@ -86,6 +86,7 @@ tools_system_app.command(name="install-completion")(tools_system.install_complet
 
 docker_app.command(name="cache")(docker_cache_cmd.run)
 
+app.command(name="run")(host_run.run)
 app.command(name="status")(status.run)
 app.command(name="doctor")(doctor.run)
 app.command(name="guide")(guide.run)

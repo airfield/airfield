@@ -2,7 +2,7 @@ import os
 import platform
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple, Union
 
 import typer
 import yaml
@@ -278,3 +278,77 @@ def complete_plan_name(incomplete: str) -> List[str]:
     except Exception:  # never print a traceback over the prompt
         return []
     return [name for name in names if name.startswith(incomplete)]
+
+
+def project_scripts(root: Path, *, strict: bool = False) -> Dict[str, Dict[str, str]]:
+    """Return normalized `scripts:` entries from a project's airfield.yaml.
+
+    Each entry accepts either a command string or a mapping with `cmd` (required)
+    and optional `description` and `workdir`.
+    """
+    data = load_project_config(root)
+    raw_scripts = data.get("scripts")
+    if raw_scripts is None:
+        return {}
+    if not isinstance(raw_scripts, dict):
+        if strict:
+            raise typer.BadParameter("'scripts' in airfield.yaml must be a mapping of script names to commands.")
+        return {}
+
+    scripts: Dict[str, Dict[str, str]] = {}
+    for raw_name, raw_entry in raw_scripts.items():
+        name = str(raw_name).strip()
+        if not name:
+            if strict:
+                raise typer.BadParameter("Script names in airfield.yaml must be non-empty strings.")
+            continue
+
+        if isinstance(raw_entry, str):
+            cmd = raw_entry.strip()
+            description = ""
+            workdir = ""
+        elif isinstance(raw_entry, dict):
+            raw_cmd = raw_entry.get("cmd")
+            cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+            raw_desc = raw_entry.get("description")
+            description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+            raw_workdir = raw_entry.get("workdir")
+            workdir = raw_workdir.strip() if isinstance(raw_workdir, str) else ""
+        else:
+            if strict:
+                raise typer.BadParameter(
+                    f"Script '{name}' must be a command string or mapping with 'cmd'."
+                )
+            continue
+
+        if not cmd:
+            if strict:
+                raise typer.BadParameter(f"Script '{name}' must define a non-empty 'cmd'.")
+            continue
+
+        scripts[name] = {
+            "cmd": cmd,
+            "description": description,
+            "workdir": workdir,
+        }
+
+    return scripts
+
+
+def project_script_names(root: Path) -> List[str]:
+    """The project's host scripts from airfield.yaml, sorted."""
+    return sorted(project_scripts(root).keys())
+
+
+def complete_project_script_name(incomplete: str) -> List[Union[str, Tuple[str, str]]]:
+    """Tab completion for a host script name defined in the project's airfield.yaml."""
+    try:
+        root = find_project_root()
+        scripts = project_scripts(root) if root is not None else {}
+    except Exception:  # never print a traceback over the prompt
+        return []
+    return [
+        (name, info["description"]) if info["description"] else name
+        for name, info in sorted(scripts.items())
+        if name.startswith(incomplete)
+    ]

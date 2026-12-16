@@ -70,3 +70,37 @@ def test_tab_does_not_load_the_heavy_libraries():
     code = f"import sys, airfield.main; print([m for m in {heavy!r} if m in sys.modules])"
     loaded = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout.strip()
     assert loaded == "[]"
+
+
+@pytest.fixture
+def project_with_scripts(project):
+    airfield_yaml = project / "airfield.yaml"
+    airfield_yaml.write_text(
+        airfield_yaml.read_text(encoding="utf-8")
+        + "\nscripts:\n"
+        + "  pair-joystick:\n"
+        + "    cmd: scripts/bluetooth_controller_manager.sh pair\n"
+        + "    description: Pair a PS4 controller over Bluetooth\n"
+        + "  joystick-status: scripts/bluetooth_controller_manager.sh connected\n",
+        encoding="utf-8",
+    )
+    return project
+
+
+def test_run_completes_project_scripts(cli_runner, project_with_scripts, monkeypatch):
+    assert complete(cli_runner, "bash", "airfield run ").split() == ["joystick-status", "pair-joystick"]
+    assert complete(cli_runner, "bash", "airfield run pa").split() == ["pair-joystick"]
+
+    zsh_answer = complete(cli_runner, "zsh", "airfield run ")
+    assert zsh_answer.startswith("_arguments"), zsh_answer
+    assert "pair-joystick" in zsh_answer
+    assert "Pair a PS4 controller over Bluetooth" in zsh_answer
+
+    (project_with_scripts / "packages").mkdir(exist_ok=True)
+    monkeypatch.chdir(project_with_scripts / "packages")
+    assert complete(cli_runner, "bash", "airfield run ").split() == ["joystick-status", "pair-joystick"]
+
+
+def test_run_outside_project_completes_files(cli_runner, temp_workspace):
+    assert complete(cli_runner, "bash", "airfield run ") == ""
+    assert complete(cli_runner, "zsh", "airfield run ") == "_files"
