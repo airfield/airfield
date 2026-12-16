@@ -732,3 +732,78 @@ def test_env_override_still_wins_inside_a_project(temp_workspace, fake_home, mon
 
     assert "workspace/install" not in " ".join(args)
     assert not (temp_workspace / "proj" / ".airfield").exists()
+
+
+def test_device_directory_uses_bind_and_cgroup_rule_for_hotplug(temp_workspace, fake_home, mocker):
+    """Directory devices (e.g. /dev/input) bind-mount with --device-cgroup-rule on
+    Docker/Podman so hot-plugged devices appear without restarting the container."""
+    import os
+    import stat
+    from types import SimpleNamespace
+    from airfield.cli.package_exec import _hotplug_device_dir_majors, docker_mount_args
+
+    pkg_dir = temp_workspace / "pkg"
+    pkg_dir.mkdir()
+    dev_dir = temp_workspace / "dev_input"
+    dev_dir.mkdir()
+    (dev_dir / "js0").write_text("", encoding="utf-8")
+    dev_file = temp_workspace / "ttyACM0"
+    dev_file.write_text("", encoding="utf-8")
+
+    # Verify _hotplug_device_dir_majors discovers character/block majors from device nodes
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        if str(path) == str(dev_dir / "js0"):
+            return SimpleNamespace(st_mode=stat.S_IFCHR | 0o664, st_rdev=os.makedev(13, 0))
+        return real_lstat(path, *args, **kwargs)
+
+    mocker.patch("airfield.cli.package_exec.os.lstat", side_effect=fake_lstat)
+    assert _hotplug_device_dir_majors(dev_dir) == [("c", 13)]
+
+    pkg = Package(name="p", devices=[str(dev_dir), str(dev_file)])
+    for engine in ("docker", "podman"):
+        mocker.patch("airfield.cli.package_exec._container_engine_alias", return_value=engine)
+        args = docker_mount_args(pkg_dir, pkg, pkg_dir, "x86_64")
+
+        pairs = list(zip(args, args[1:]))
+        assert ("-v", f"{dev_dir}:{dev_dir}") in pairs
+        assert ("--device-cgroup-rule", "c 13:* rmw") in pairs
+        assert ("--device", str(dev_dir)) not in pairs
+        assert ("--device", str(dev_file)) in pairs
+        assert args.count("--device-cgroup-rule") == 1
+
+
+def test_device_directory_deduplicates_with_air_mounts(temp_workspace, fake_home, mocker):
+    from airfield.cli.package_exec import docker_mount_args
+
+    pkg_dir = temp_workspace / "pkg"
+    pkg_dir.mkdir()
+    dev_dir = temp_workspace / "dev_input"
+    dev_dir.mkdir()
+    (pkg_dir / ".air").write_text(f"mounts:\n  - {dev_dir}\n", encoding="utf-8")
+
+    mocker.patch("airfield.cli.package_exec._container_engine_alias", return_value="docker")
+    mocker.patch("airfield.cli.package_exec._hotplug_device_dir_majors", return_value=[("c", 13)])
+
+    args = docker_mount_args(pkg_dir, Package(name="p", devices=[str(dev_dir)]), pkg_dir, "x86_64")
+    v_targets = [v for f, v in zip(args, args[1:]) if f == "-v" and v == f"{dev_dir}:{dev_dir}"]
+    assert len(v_targets) == 1
+    assert ("--device-cgroup-rule", "c 13:* rmw") in list(zip(args, args[1:]))
+
+
+def test_device_directory_falls_back_to_device_flag_on_non_docker_engines(temp_workspace, fake_home, mocker):
+    from airfield.cli.package_exec import docker_mount_args
+
+    pkg_dir = temp_workspace / "pkg"
+    pkg_dir.mkdir()
+    dev_dir = temp_workspace / "dev_input"
+    dev_dir.mkdir()
+
+    pkg = Package(name="p", devices=[str(dev_dir)])
+    for engine in ("apptainer", "container"):
+        mocker.patch("airfield.cli.package_exec._container_engine_alias", return_value=engine)
+        args = docker_mount_args(pkg_dir, pkg, pkg_dir, "x86_64")
+        pairs = list(zip(args, args[1:]))
+        assert ("--device", str(dev_dir)) in pairs
+        assert "--device-cgroup-rule" not in args

@@ -211,6 +211,8 @@ def test_build_apptainer_exec_cmd_and_gpu_args(tmp_path, monkeypatch, mocker):
         mount_args=[
             "-v", "/host/src:/u/tsoi/workspace/src/sim",
             "-v", "/tmp/.X11-unix:/tmp/.X11-unix",
+            "-v", "/dev/input:/dev/input",
+            "--device-cgroup-rule", "c 13:* rmw",
             "--device", "/dev/ttyACM0",
             "--group-add", "dialout",
         ],
@@ -232,6 +234,8 @@ def test_build_apptainer_exec_cmd_and_gpu_args(tmp_path, monkeypatch, mocker):
     assert "-B" in cmd
     assert "/host/src:/u/tsoi/workspace/src/sim" in cmd
     assert "/tmp/.X11-unix:/tmp/.X11-unix" in cmd
+    assert "/dev/input:/dev/input" not in cmd
+    assert "--device-cgroup-rule" not in cmd
     assert "/dev/ttyACM0" not in cmd
     assert "--group-add" not in cmd
     assert "HOME=/should-be-ignored" not in cmd

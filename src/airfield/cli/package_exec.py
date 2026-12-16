@@ -8,6 +8,7 @@ import re
 import glob
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1006,6 +1007,37 @@ def in_airfield_container() -> bool:
     return os.environ.get("IN_AIRFIELD_CONTAINER") == "1"
 
 
+_HOTPLUG_DEVICE_DIR_MAJORS: dict[str, tuple[tuple[str, int], ...]] = {
+    "/dev/input": (("c", 13),),
+    "/dev/bus/usb": (("c", 189),),
+    "/dev/snd": (("c", 116),),
+}
+
+
+def _hotplug_device_dir_majors(dev_path: Path) -> List[Tuple[str, int]]:
+    """Return sorted (type, major) device pairs for a host device directory."""
+    majors: set[Tuple[str, int]] = set()
+    candidates = {os.path.normpath(str(dev_path))}
+    try:
+        candidates.add(str(dev_path.resolve()))
+    except OSError:
+        pass
+    for key in candidates:
+        majors.update(_HOTPLUG_DEVICE_DIR_MAJORS.get(key, ()))
+
+    for dirpath, _dirnames, filenames in os.walk(dev_path, followlinks=False):
+        for name in filenames:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISCHR(st.st_mode):
+                majors.add(("c", os.major(st.st_rdev)))
+            elif stat.S_ISBLK(st.st_mode):
+                majors.add(("b", os.major(st.st_rdev)))
+    return sorted(majors)
+
+
 def docker_mount_args(pkg_dir: Path, pkg: Package, source_root: Path, target_device: str) -> List[str]:
     """Build docker -v mount arguments from package source and config mounts."""
     from airfield.dependency_resolver import resolve_dependencies
@@ -1074,14 +1106,34 @@ def docker_mount_args(pkg_dir: Path, pkg: Package, source_root: Path, target_dev
         seen_targets.add(mount_str)
 
     # Pass through declared host devices (e.g. VESC serial /dev/ttyACM0, joystick
-    # /dev/input/js0) and supplementary groups (e.g. dialout) so nodes can access
+    # /dev/input) and supplementary groups (e.g. dialout) so nodes can access
     # hardware. Devices that aren't present are skipped so the container still
     # starts and the node reports the missing device itself.
+    # For Docker/Podman, directory devices (e.g. /dev/input) are bind-mounted
+    # with --device-cgroup-rule so newly hot-plugged nodes appear dynamically
+    # instead of being statically snapshotted at container start.
+    engine = _container_engine_alias()
+    seen_cgroup_rules: set[str] = set()
     for dev in pkg.devices:
-        if Path(dev).exists():
-            mount_args.extend(["--device", dev])
-        else:
+        dev_path = Path(dev)
+        if not dev_path.exists():
             print(f"[WARN] Skipping device '{dev}': not present on host")
+            continue
+        if dev_path.is_dir() and engine in {"docker", "podman"}:
+            majors = _hotplug_device_dir_majors(dev_path)
+            if majors:
+                dev_str = os.path.normpath(str(dev_path))
+                if dev_str not in seen_mounts and dev_str not in seen_targets:
+                    mount_args.extend(["-v", f"{dev_str}:{dev_str}"])
+                    seen_mounts.add(dev_str)
+                    seen_targets.add(dev_str)
+                for dev_type, major in majors:
+                    rule = f"{dev_type} {major}:* rmw"
+                    if rule not in seen_cgroup_rules:
+                        mount_args.extend(["--device-cgroup-rule", rule])
+                        seen_cgroup_rules.add(rule)
+                continue
+        mount_args.extend(["--device", dev])
     for grp in pkg.group_add:
         mount_args.extend(["--group-add", grp])
 
@@ -1191,13 +1243,18 @@ def build_apptainer_exec_cmd(
     while i < len(mount_args):
         flag = mount_args[i]
         if flag in {"-v", "--volume"} and i + 1 < len(mount_args):
-            cmd.extend(["-B", mount_args[i + 1]])
+            spec = mount_args[i + 1]
+            # Apptainer mounts host /dev automatically; skip explicit /dev binds.
+            if not spec.split(":", 1)[0].startswith("/dev/"):
+                cmd.extend(["-B", spec])
             i += 2
         elif flag == "--device" and i + 1 < len(mount_args):
             dev = mount_args[i + 1]
             # Apptainer mounts host /dev automatically; only bind non-/dev paths explicitly.
             if not dev.startswith("/dev/"):
                 cmd.extend(["-B", f"{dev}:{dev}"])
+            i += 2
+        elif flag == "--device-cgroup-rule" and i + 1 < len(mount_args):
             i += 2
         elif flag == "--group-add" and i + 1 < len(mount_args):
             # Apptainer already runs with the caller's host supplementary groups.
