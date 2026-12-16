@@ -156,7 +156,7 @@ def run(
 
     if is_arm_mac():
         run_cmd = [
-            "container", "run", "--rm",
+            "container", "run", "-i", "--rm",
             *mount_args,
             *entry_env_args,
             "-w", container_workdir(pkg),
@@ -179,7 +179,7 @@ def run(
             returncode = run_container_foreground(run_cmd)
     else:
         run_cmd = [
-            "docker", "run", "--rm",
+            "docker", "run", "-i", "--rm",
             "--group-add", "0",
             "--ipc=host", "--network=host",
             *mount_args,

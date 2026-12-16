@@ -68,6 +68,19 @@ def test_package_run(cli_runner, mock_package_context, mock_docker):
     called_args = mock_docker.call_args[0][0]
     assert called_args[-3:] == ["/bin/bash", "-lc", "echo 'starting'"]
 
+
+def test_package_run_docker_keeps_stdin_open(cli_runner, mock_package_context, mock_docker, mocker):
+    mock_docker.return_value.returncode = 0
+    mocker.patch("shutil.which", return_value="/usr/bin/docker")
+    result = cli_runner.invoke(app, ["package", "run", ".", "start", "--execution", "container"])
+
+    assert result.exit_code == 0
+    called_args = mock_docker.call_args[0][0]
+    assert called_args[:4] == ["docker", "run", "-i", "--rm"]
+    assert "-t" not in called_args
+    assert "-it" not in called_args
+    assert called_args[-3:] == ["/bin/bash", "-lc", "echo 'starting'"]
+
 def test_project_run(cli_runner, mock_package_context, mock_docker):
     mock_docker.return_value.returncode = 0
     result = cli_runner.invoke(app, ["project", "run", "."])
@@ -132,6 +145,9 @@ def test_package_cmd_implicit(cli_runner, mock_package_context, mock_docker, moc
     assert result.exit_code == 0
     called_args = mock_docker.call_args[0][0]
     assert called_args[-3:] == ["/bin/bash", "-lc", "echo hello"]
+    assert "-i" in called_args
+    assert "-t" not in called_args
+    assert "-it" not in called_args
 
 
 def _make_project_with_package(tmp_path, *, project_base=None, package_base=None,
