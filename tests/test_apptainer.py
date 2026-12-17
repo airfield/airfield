@@ -206,6 +206,12 @@ def test_build_apptainer_exec_cmd_and_gpu_args(tmp_path, monkeypatch, mocker):
 
     assert gpu_runtime_args() == ["--nv"]
 
+    # When AIRFIELD_CONTAINER_ENGINE=apptainer overrides a host that also has
+    # /usr/bin/docker (e.g. podman-docker on UTCS Ubuntu 24.04 workstations),
+    # gpu_runtime_args() must still return Apptainer "--nv" rather than Docker "-e" flags.
+    mocker.patch("airfield.cli.package_exec.shutil.which", return_value="/usr/bin/docker")
+    assert gpu_runtime_args() == ["--nv"]
+
     cmd = build_apptainer_exec_cmd(
         image_name="/tmp/sim.sif",
         mount_args=[
@@ -414,3 +420,20 @@ def test_detect_apptainer_build_restriction_apparmor_brace_expansion(tmp_path, m
     )
     msg = detect_apptainer_build_restriction()
     assert msg is not None and "tsoi" in msg
+
+
+def test_container_engine_alias_detects_podman_shell_wrapper(tmp_path, monkeypatch, mocker):
+    from airfield.cli.package_exec import _container_engine_alias
+
+    wrapper = tmp_path / "docker"
+    wrapper.write_text('#!/bin/sh\nexec /usr/bin/podman "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+
+    monkeypatch.delenv("AIRFIELD_CONTAINER_ENGINE", raising=False)
+    mocker.patch("airfield.runtime.is_arm_mac", return_value=False)
+    mocker.patch("airfield.runtime.shutil.which", return_value=str(wrapper))
+    mocker.patch("airfield.cli.package_exec.shutil.which", return_value=str(wrapper))
+    assert _container_engine_alias() == "podman"
+
+    monkeypatch.setenv("AIRFIELD_CONTAINER_ENGINE", "apptainer")
+    assert _container_engine_alias() == "apptainer"

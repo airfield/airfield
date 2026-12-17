@@ -1141,19 +1141,28 @@ def docker_mount_args(pkg_dir: Path, pkg: Package, source_root: Path, target_dev
 
 
 def _container_engine_alias() -> str:
-    if is_arm_mac():
-        return "container"
+    engine = detect_container_engine()
+    if engine in {"container", "apptainer", "singularity"}:
+        return engine
     docker_path = shutil.which("docker")
     if docker_path is not None:
-        resolved = str(Path(docker_path).resolve()).lower()
-        if "podman" in resolved:
-            return "podman"
-        if "singularity" in resolved:
-            return "singularity"
-        if "apptainer" in resolved:
-            return "apptainer"
+        docker_file = Path(docker_path)
+        resolved = str(docker_file.resolve()).lower()
+        for candidate in ("podman", "singularity", "apptainer"):
+            if candidate in resolved:
+                return candidate
+        # Ubuntu's podman-docker package installs /usr/bin/docker as a small
+        # POSIX shell wrapper (`exec /usr/bin/podman "$@"`) rather than a symlink.
+        try:
+            if docker_file.is_file() and docker_file.stat().st_size <= 4096:
+                wrapper_text = docker_file.read_text(encoding="utf-8", errors="ignore").lower()
+                for candidate in ("podman", "singularity", "apptainer"):
+                    if candidate in wrapper_text:
+                        return candidate
+        except OSError:
+            pass
         return "docker"
-    return detect_container_engine()
+    return engine
 
 
 def _is_jetson() -> bool:
