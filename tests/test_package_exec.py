@@ -807,3 +807,131 @@ def test_device_directory_falls_back_to_device_flag_on_non_docker_engines(temp_w
         pairs = list(zip(args, args[1:]))
         assert ("--device", str(dev_dir)) in pairs
         assert "--device-cgroup-rule" not in args
+
+
+
+def test_cpuset_runtime_args_excludes_isolated_cpus(tmp_path, monkeypatch, mocker):
+    from airfield.cli.package_exec import cpuset_runtime_args
+    from airfield.models import Package
+
+    for k in ("AIRFIELD_CPUSET", "AIRFIELD_RESPECT_ISOLATED_CPUS"):
+        monkeypatch.delenv(k, raising=False)
+    mocker.patch("airfield.cli.package_exec.is_arm_mac", return_value=False)
+    mocker.patch("airfield.cli.package_exec.is_apptainer_engine", return_value=False)
+    mocker.patch("airfield.cli.package_exec._container_engine_alias", return_value="docker")
+
+    sysfs = tmp_path / "cpu"
+    sysfs.mkdir()
+    (sysfs / "online").write_text("0-13\n", encoding="utf-8")
+    (sysfs / "isolated").write_text("4-7\n", encoding="utf-8")
+
+    assert cpuset_runtime_args(cpu_sysfs_dir=sysfs) == ["--cpuset-cpus", "0-3,8-13"]
+
+    # Opt-out via env var
+    monkeypatch.setenv("AIRFIELD_RESPECT_ISOLATED_CPUS", "0")
+    assert cpuset_runtime_args(cpu_sysfs_dir=sysfs) == []
+    monkeypatch.delenv("AIRFIELD_RESPECT_ISOLATED_CPUS")
+
+    # Explicit override via AIRFIELD_CPUSET
+    monkeypatch.setenv("AIRFIELD_CPUSET", "0-3")
+    assert cpuset_runtime_args(cpu_sysfs_dir=sysfs) == ["--cpuset-cpus", "0-3"]
+    monkeypatch.setenv("AIRFIELD_CPUSET", "off")
+    assert cpuset_runtime_args(cpu_sysfs_dir=sysfs) == []
+    monkeypatch.delenv("AIRFIELD_CPUSET")
+
+    # Package-level cpuset_cpus override & opt-out
+    assert cpuset_runtime_args(Package(name="p", cpuset_cpus="8-13"), cpu_sysfs_dir=sysfs) == ["--cpuset-cpus", "8-13"]
+    assert cpuset_runtime_args(Package(name="p", cpuset_cpus="none"), cpu_sysfs_dir=sysfs) == []
+
+    # Empty isolated file -> no flag emitted
+    (sysfs / "isolated").write_text("\n", encoding="utf-8")
+    assert cpuset_runtime_args(cpu_sysfs_dir=sysfs) == []
+
+
+def test_fastdds_runtime_args_project_pkg_and_env(tmp_path, monkeypatch):
+    from airfield.cli.package_exec import fastdds_runtime_args
+    from airfield.models import Package
+
+    monkeypatch.delenv("AIRFIELD_FASTDDS_PROFILE", raising=False)
+
+    proj = tmp_path / "ws"
+    (proj / "packages" / "demo").mkdir(parents=True)
+    (proj / "config").mkdir()
+    proj_xml = proj / "config" / "fastdds.xml"
+    proj_xml.write_text("<profiles/>", encoding="utf-8")
+    pkg_xml = proj / "packages" / "demo" / "pkg_fastdds.xml"
+    pkg_xml.write_text("<profiles/>", encoding="utf-8")
+    (proj / "airfield.yaml").write_text(
+        "kind: project\nname: ws\nfastdds_profile: config/fastdds.xml\n",
+        encoding="utf-8",
+    )
+
+    pkg_dir = proj / "packages" / "demo"
+    mounts, envs = fastdds_runtime_args(pkg_dir, Package(name="demo", ros_distro="kilted"))
+    assert mounts == ["-v", f"{proj_xml.resolve()}:/opt/airfield-fastdds.xml:ro"]
+    assert envs == ["-e", "FASTDDS_DEFAULT_PROFILES_FILE=/opt/airfield-fastdds.xml"]
+
+    # Package-level override beats project default
+    mounts2, envs2 = fastdds_runtime_args(
+        pkg_dir, Package(name="demo", ros_distro="kilted", fastdds_profile="pkg_fastdds.xml")
+    )
+    assert mounts2 == ["-v", f"{pkg_xml.resolve()}:/opt/airfield-fastdds.xml:ro"]
+    assert envs2 == ["-e", "FASTDDS_DEFAULT_PROFILES_FILE=/opt/airfield-fastdds.xml"]
+
+    # Env override to "off" disables
+    monkeypatch.setenv("AIRFIELD_FASTDDS_PROFILE", "off")
+    assert fastdds_runtime_args(pkg_dir, Package(name="demo", ros_distro="kilted")) == ([], [])
+
+    # Missing file warns and skips gracefully
+    monkeypatch.setenv("AIRFIELD_FASTDDS_PROFILE", str(tmp_path / "missing.xml"))
+    assert fastdds_runtime_args(pkg_dir, Package(name="demo", ros_distro="kilted")) == ([], [])
+
+
+def test_scrub_stale_fastdds_shm_ports(tmp_path, monkeypatch):
+    import os
+    import time
+    from airfield.cli.package_exec import scrub_stale_fastdds_shm_ports
+
+    monkeypatch.delenv("AIRFIELD_SCRUB_FASTDDS_SHM", raising=False)
+    shm = tmp_path / "shm"
+    shm.mkdir()
+    old_t = time.time() - 60.0
+
+    # 1. Old 0-byte port + mutex -> MUST be removed
+    zombie = shm / "fastdds_port7007"
+    zombie.write_bytes(b"")
+    os.utime(zombie, (old_t, old_t))
+    zombie_mtx = shm / "sem.fastdds_port7007_mutex"
+    zombie_mtx.write_bytes(b"x" * 32)
+
+    # 2. Healthy non-empty port -> MUST stay
+    healthy = shm / "fastdds_port7000"
+    healthy.write_bytes(b"x" * 52416)
+    os.utime(healthy, (old_t, old_t))
+    healthy_mtx = shm / "sem.fastdds_port7000_mutex"
+    healthy_mtx.write_bytes(b"x" * 32)
+
+    # 3. 0-byte _el lock file -> NEVER remove
+    el_lock = shm / "fastdds_port7000_el"
+    el_lock.write_bytes(b"")
+    os.utime(el_lock, (old_t, old_t))
+
+    # 4. Fresh (<10s) 0-byte port -> MUST stay (might be mid-init)
+    fresh = shm / "fastdds_port7009"
+    fresh.write_bytes(b"")
+
+    removed = scrub_stale_fastdds_shm_ports(shm_dir=shm, min_age_sec=10.0)
+    assert removed == 1
+    assert not zombie.exists()
+    assert not zombie_mtx.exists()
+    assert healthy.exists() and healthy_mtx.exists()
+    assert el_lock.exists()
+    assert fresh.exists()
+
+    # Opt-out via env var
+    zombie2 = shm / "fastdds_port7008"
+    zombie2.write_bytes(b"")
+    os.utime(zombie2, (old_t, old_t))
+    monkeypatch.setenv("AIRFIELD_SCRUB_FASTDDS_SHM", "0")
+    assert scrub_stale_fastdds_shm_ports(shm_dir=shm, min_age_sec=10.0) == 0
+    assert zombie2.exists()

@@ -151,6 +151,16 @@ class Package(BaseModel):
     # Extra args appended to the auto `colcon build` run by the container entry
     # wrapper, e.g. "--cmake-args -DCMAKE_BUILD_MODE=Hardware".
     colcon_args: Optional[str] = None
+    # How newly-introduced pip conflicts are handled during build: strict|warn|off.
+    # None inherits AIRFIELD_PIP_CHECK (default strict).
+    pip_check: Optional[str] = None
+    # Optional FastDDS XML profile path (absolute or relative to package/project root)
+    # mounted read-only at /opt/airfield-fastdds.xml and exported via
+    # FASTDDS_DEFAULT_PROFILES_FILE.
+    fastdds_profile: Optional[str] = None
+    # Optional Docker/Podman --cpuset-cpus override (or "none"/"off" to disable
+    # automatic exclusion of kernel-isolated RT CPUs).
+    cpuset_cpus: Optional[str] = None
     default_workdir: Optional[str] = None
     devices: List[str] = Field(default_factory=list)
     group_add: List[str] = Field(default_factory=list)
@@ -191,6 +201,25 @@ class Package(BaseModel):
         colcon_args = data.get("colcon_args")
         if isinstance(colcon_args, str):
             data["colcon_args"] = colcon_args.strip() or None
+
+        pip_check = data.get("pip_check")
+        if isinstance(pip_check, str):
+            norm_pc = pip_check.strip().lower()
+            if norm_pc and norm_pc not in {"strict", "warn", "off"}:
+                raise ValueError(
+                    f"pip_check in {path} must be one of strict, warn, off (got {pip_check!r})"
+                )
+            data["pip_check"] = norm_pc or None
+        elif pip_check is not None:
+            raise ValueError(f"pip_check in {path} must be a string (strict, warn, or off)")
+
+        fastdds_profile = data.get("fastdds_profile")
+        if isinstance(fastdds_profile, str):
+            data["fastdds_profile"] = fastdds_profile.strip() or None
+
+        cpuset_cpus = data.get("cpuset_cpus")
+        if isinstance(cpuset_cpus, str):
+            data["cpuset_cpus"] = cpuset_cpus.strip() or None
 
         # Devices (e.g. /dev/ttyACM0) and supplementary group ids/names are
         # normalized to clean string lists (YAML may parse GIDs as ints).

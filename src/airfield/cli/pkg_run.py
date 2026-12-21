@@ -18,8 +18,10 @@ from airfield.cli.package_exec import (
     build_apptainer_exec_cmd,
     build_package_image,
     container_workdir,
+    cpuset_runtime_args,
     docker_mount_args,
     entry_wrap_args,
+    fastdds_runtime_args,
     gpu_runtime_args,
     in_airfield_container,
     resolve_package_context,
@@ -149,8 +151,12 @@ def run(
     image_name = build_package_image(pkg_dir, pkg, deps, target_device=target_device)
 
     mount_args = docker_mount_args(pkg_dir, pkg, source_root, target_device)
+    fastdds_mounts, fastdds_envs = fastdds_runtime_args(pkg_dir, pkg)
+    mount_args = [*mount_args, *fastdds_mounts]
     runtime_gpu_args = gpu_runtime_args()
+    runtime_cpu_args = cpuset_runtime_args(pkg, pkg_dir)
     entry_env_args, container_cmd = entry_wrap_args(pkg, command_text)
+    entry_env_args = [*entry_env_args, *fastdds_envs]
     console.print(f"Build successful. Running [bold]{run_name}[/bold] in [cyan]{image_name}[/cyan]:")
     console.print(f"  [blue]> {command_text}[/blue]")
 
@@ -182,6 +188,7 @@ def run(
             "docker", "run", "-i", "--rm",
             "--group-add", "0",
             "--ipc=host", "--network=host",
+            *runtime_cpu_args,
             *mount_args,
             *entry_env_args,
             "-w", container_workdir(pkg),

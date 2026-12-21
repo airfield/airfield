@@ -10,8 +10,10 @@ from airfield.cli.package_exec import (
     build_apptainer_exec_cmd,
     build_package_image,
     container_workdir,
+    cpuset_runtime_args,
     docker_mount_args,
     entry_wrap_args,
+    fastdds_runtime_args,
     gpu_runtime_args,
     resolve_package_context,
     run_container_foreground,
@@ -35,7 +37,10 @@ def run(
     image_name = build_package_image(pkg_dir, pkg, deps, target_device=target_device)
 
     mount_args = docker_mount_args(pkg_dir, pkg, source_root, target_device)
+    fastdds_mounts, fastdds_envs = fastdds_runtime_args(pkg_dir, pkg)
+    mount_args = [*mount_args, *fastdds_mounts]
     runtime_gpu_args = gpu_runtime_args()
+    runtime_cpu_args = cpuset_runtime_args(pkg, pkg_dir)
 
     run_name = "test" if test else "default"
     entrypoint_cmd = pkg.run.get(run_name)
@@ -51,6 +56,7 @@ def run(
     else:
         console.print("[yellow]Warning: No 'default' run command defined in airfield.yaml. Dropping into interactive shell.[/yellow]")
         entry_env_args, container_cmd = shell_wrap_args()
+    entry_env_args = [*entry_env_args, *fastdds_envs]
 
     if is_arm_mac():
         run_cmd = [
@@ -80,6 +86,7 @@ def run(
             "docker", "run", "-it", "--rm",
             "--group-add", "0",
             "--ipc=host", "--network=host",
+            *runtime_cpu_args,
             *mount_args,
             *entry_env_args,
             "-w", container_workdir(pkg),

@@ -568,8 +568,16 @@ packages = []
         feed("scheme", IMAGE_SCHEME)
         # The text with cache mounts is the canonical one. Whether this
         # machine's engine supports them changes how the image is built, not
-        # what ends up in it.
-        dockerfile = self.generate_dockerfile(cache_mounts_enabled=True)
+        # what ends up in it. Likewise, AIRFIELD_PIP_CHECK=warn vs strict only
+        # changes whether the read-only verify step fails the build -- both
+        # copy the same script and produce byte-identical images, so hash them
+        # canonically under "strict" ("off" still differs because it omits
+        # /opt/airfield-pip-check.sh from the image).
+        canonical_pip_check = "strict" if self._pip_check_mode() != "off" else "off"
+        dockerfile = self.generate_dockerfile(
+            cache_mounts_enabled=True,
+            pip_check_mode=canonical_pip_check,
+        )
         feed("dockerfile", dockerfile)
         feed("platform", self._resolve_docker_platform() or self.target_device)
         # A build argument only counts if some command reads it. Every image
@@ -652,6 +660,8 @@ packages = []
     def _pip_check_mode(self) -> str:
         """How a newly-introduced pip conflict is handled: strict|warn|off."""
         raw = (os.environ.get("AIRFIELD_PIP_CHECK") or "").strip().lower()
+        if not raw:
+            raw = (getattr(self.package, "pip_check", None) or "").strip().lower()
         if raw in {"off", "0", "false", "no", "none"}:
             return "off"
         if raw in {"warn", "warning", "soft"}:
@@ -789,7 +799,12 @@ packages = []
             f"    python3 -m pip install {quoted}"
         )
 
-    def generate_dockerfile(self, cache_mounts_enabled: bool = True) -> str:
+    def generate_dockerfile(
+        self,
+        cache_mounts_enabled: bool = True,
+        *,
+        pip_check_mode: Optional[str] = None,
+    ) -> str:
         lines = []
 
         # Add optimization comment at the top
@@ -877,7 +892,7 @@ packages = []
             "    fi"
         )
 
-        pip_check_mode = self._pip_check_mode()
+        pip_check_mode = pip_check_mode if pip_check_mode is not None else self._pip_check_mode()
         if pip_check_mode != "off":
             # The baseline must be recorded before any dependency install
             # runs: everything broken from here on is attributable to this
@@ -1032,7 +1047,12 @@ packages = []
             return "localimage", str(expanded)
         return "docker", base
 
-    def generate_apptainer_def(self, labels: Optional[Dict[str, str]] = None) -> str:
+    def generate_apptainer_def(
+        self,
+        labels: Optional[Dict[str, str]] = None,
+        *,
+        pip_check_mode: Optional[str] = None,
+    ) -> str:
         """Generate an Apptainer definition file equivalent to generate_dockerfile()."""
         bootstrap, from_ref = self._apptainer_bootstrap()
         lines = [
@@ -1046,7 +1066,7 @@ packages = []
         ]
         if self.ros_distro:
             lines.append("    airfield-entry.sh /opt/airfield-entry.sh")
-        pip_check_mode = self._pip_check_mode()
+        pip_check_mode = pip_check_mode if pip_check_mode is not None else self._pip_check_mode()
         if pip_check_mode != "off":
             lines.append("    airfield-pip-check.sh /opt/airfield-pip-check.sh")
 

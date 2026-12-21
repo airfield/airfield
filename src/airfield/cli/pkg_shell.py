@@ -12,10 +12,13 @@ from airfield.cli.package_exec import (
     build_apptainer_exec_cmd,
     build_package_image,
     container_workdir,
+    cpuset_runtime_args,
     docker_mount_args,
+    fastdds_runtime_args,
     gpu_runtime_args,
     in_airfield_container,
     resolve_package_context,
+    scrub_stale_fastdds_shm_ports,
     shell_wrap_args,
 )
 
@@ -39,8 +42,12 @@ def run(
 
     console.print(f"Build successful. Opening shell in [cyan]{image_name}[/cyan]...")
     mount_args = docker_mount_args(pkg_dir, pkg, source_root, target_device)
+    fastdds_mounts, fastdds_envs = fastdds_runtime_args(pkg_dir, pkg)
+    mount_args = [*mount_args, *fastdds_mounts]
     runtime_gpu_args = gpu_runtime_args()
+    runtime_cpu_args = cpuset_runtime_args(pkg, pkg_dir)
     user_env_args, shell_cmd = shell_wrap_args()
+    user_env_args = [*user_env_args, *fastdds_envs]
     if is_arm_mac():
         run_cmd = [
             "container", "run", "-it", "--rm",
@@ -65,10 +72,12 @@ def run(
             )
             result = subprocess.run(run_cmd)
     else:
+        scrub_stale_fastdds_shm_ports()
         run_cmd = [
             "docker", "run", "-it", "--rm",
             "--group-add", "0",
             "--ipc=host", "--network=host",
+            *runtime_cpu_args,
             *mount_args,
             *user_env_args,
             "-w", container_workdir(pkg),

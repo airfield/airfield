@@ -771,3 +771,57 @@ def test_container_leaves_mounted_files_alone(tmp_path):
 def test_container_without_an_identity_runs_as_it_is(tmp_path):
     result = _run_in_container(tmp_path, {}, "id -u")
     assert (result.returncode, result.stdout.strip()) == (0, "0")
+
+
+
+def test_fingerprint_same_for_strict_and_warn_pip_check(monkeypatch):
+    """AIRFIELD_PIP_CHECK=warn vs strict only affects whether the read-only
+    verify step fails a build; both copy the same script and produce identical
+    images, so they must resolve to the same fingerprint tag. ``off`` omits
+    the script from the image and still gets a distinct tag."""
+    for name in ("AIRFIELD_TORCH_INSTALL_TARGET", "TORCH_INSTALL_TARGET", "AIRFIELD_PIP_CHECK"):
+        monkeypatch.delenv(name, raising=False)
+
+    strict_tag = _ros_builder().fingerprint()
+
+    monkeypatch.setenv("AIRFIELD_PIP_CHECK", "warn")
+    warn_builder = _ros_builder()
+    assert warn_builder.fingerprint() == strict_tag
+    assert "/opt/airfield-pip-check.sh verify /opt/airfield-pip-baseline.txt warn" in warn_builder.generate_dockerfile()
+
+    monkeypatch.delenv("AIRFIELD_PIP_CHECK", raising=False)
+    pkg_warn = Builder(Package(name="p", ros_distro="jazzy", pip_check="warn"), _ros_builder().dependencies, "arm64")
+    assert pkg_warn.fingerprint() == strict_tag
+    assert "/opt/airfield-pip-check.sh verify /opt/airfield-pip-baseline.txt warn" in pkg_warn.generate_dockerfile()
+
+    monkeypatch.setenv("AIRFIELD_PIP_CHECK", "off")
+    off_tag = _ros_builder().fingerprint()
+    assert off_tag != strict_tag
+
+
+def test_no_build_fails_fast_when_image_missing(tmp_path, monkeypatch, mocker):
+    """AIRFIELD_NO_BUILD=1 must refuse to trigger an unexpected image build."""
+    import typer
+    import pytest
+
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    pkg = Package(name="demo", ros_distro="jazzy")
+
+    monkeypatch.setenv("AIRFIELD_NO_BUILD", "1")
+    monkeypatch.delenv("AIRFIELD_PIP_CHECK", raising=False)
+    mocker.patch("airfield.cli.package_exec.is_arm_mac", return_value=False)
+    mocker.patch("airfield.cli.package_exec.is_apptainer_engine", return_value=False)
+    mocker.patch("airfield.cli.package_exec.image_registry", return_value=None)
+    mocker.patch("airfield.cli.package_exec._reusable_image", return_value=None)
+    build_spy = mocker.patch.object(Builder, "build", return_value=(True, "airfield-pkg-demo:deadbeef0000"))
+
+    with pytest.raises(typer.Exit) as exc:
+        build_package_image(pkg_dir, pkg, [], target_device="arm64")
+    assert exc.value.exit_code == 1
+    build_spy.assert_not_called()
+
+    # When cached locally, AIRFIELD_NO_BUILD=1 reuses the image cleanly.
+    mocker.patch("airfield.cli.package_exec._reusable_image", return_value="airfield-pkg-demo:cached123456")
+    assert build_package_image(pkg_dir, pkg, [], target_device="arm64") == "airfield-pkg-demo:cached123456"
+    build_spy.assert_not_called()

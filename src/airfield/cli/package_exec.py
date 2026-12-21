@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from string import Template
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import typer
 import yaml
@@ -105,6 +105,9 @@ def run_container_foreground(run_cmd: List[str]) -> int:
 
     if run_cmd[0] != "docker":
         return subprocess.run(run_cmd).returncode
+
+    if "--ipc=host" in run_cmd:
+        scrub_stale_fastdds_shm_ports()
 
     name = f"airfield-run-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     # insert `--name <name>` immediately after the `run` subcommand
@@ -578,6 +581,13 @@ def _drop_older_tags(package_name: str, tag: str, registry: Optional[str]) -> No
         _docker("rmi", reference)
 
 
+def _no_build_enabled() -> bool:
+    """True when AIRFIELD_NO_BUILD forbids triggering a fresh image build."""
+    return (os.environ.get("AIRFIELD_NO_BUILD") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _reusable_apptainer_image(package_name: str, tag: str) -> Optional[str]:
     sif = apptainer_sif_path(package_name, tag)
     if sif.is_file():
@@ -689,6 +699,12 @@ def build_package_image(
                     _drop_older_apptainer_sifs(pkg.name, tag)
 
         if image_path is None:
+            if not rebuild and _no_build_enabled():
+                print(
+                    f"Error: AIRFIELD_NO_BUILD=1 and no cached Apptainer image was found "
+                    f"for '{pkg.name}' (tag {tag}). Run 'airfield package build {pkg.name}' first."
+                )
+                raise typer.Exit(1)
             success, image_path = builder.build(
                 context_dir=pkg_dir,
                 show_all_output=show_all_output,
@@ -718,6 +734,12 @@ def build_package_image(
                 _drop_older_tags(pkg.name, tag, registry)
 
     if image is None:
+        if not rebuild and _no_build_enabled():
+            print(
+                f"Error: AIRFIELD_NO_BUILD=1 and no cached Docker image was found "
+                f"for '{pkg.name}' ({local}). Run 'airfield package build {pkg.name}' first."
+            )
+            raise typer.Exit(1)
         success, image = builder.build(
             context_dir=pkg_dir,
             show_all_output=show_all_output,
@@ -1226,6 +1248,233 @@ def gpu_runtime_args() -> List[str]:
             args.extend(["--device", dev])
 
     return args
+
+
+_FASTDDS_PORT_SHM_RE = re.compile(r"^fastdds_port[0-9]+$")
+_DISABLED_VALUES = frozenset({"0", "false", "no", "off", "none"})
+_FASTDDS_CONTAINER_PATH = "/opt/airfield-fastdds.xml"
+
+
+def _parse_cpu_list(spec: str) -> set[int]:
+    """Parse a Linux kernel CPU list like '0-3,8-13' into a set of CPU ids."""
+    cpus: set[int] = set()
+    for part in (spec or "").strip().split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            try:
+                lo, hi = int(lo_s), int(hi_s)
+            except ValueError:
+                continue
+            if hi >= lo >= 0:
+                cpus.update(range(lo, hi + 1))
+        else:
+            try:
+                idx = int(token)
+            except ValueError:
+                continue
+            if idx >= 0:
+                cpus.add(idx)
+    return cpus
+
+
+def _format_cpu_list(cpus: Iterable[int]) -> str:
+    """Format a set/iterable of CPU ids into compact Linux cpuset notation."""
+    ordered = sorted(set(cpus))
+    if not ordered:
+        return ""
+    ranges: List[str] = []
+    start = prev = ordered[0]
+    for cpu in ordered[1:]:
+        if cpu == prev + 1:
+            prev = cpu
+            continue
+        ranges.append(f"{start}-{prev}" if prev > start else str(start))
+        start = prev = cpu
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    return ",".join(ranges)
+
+
+def _read_project_yaml_field(pkg_dir: Optional[Path], field: str) -> Optional[str]:
+    if pkg_dir is None:
+        return None
+    root = find_project_root(pkg_dir)
+    if root is None:
+        return None
+    data = _load_yaml(root / AIRFIELD_CONFIG)
+    if not isinstance(data, dict):
+        return None
+    val = data.get(field)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def cpuset_runtime_args(
+    pkg: Optional[Package] = None,
+    pkg_dir: Optional[Path] = None,
+    *,
+    cpu_sysfs_dir: Path = Path("/sys/devices/system/cpu"),
+) -> List[str]:
+    """Return ``--cpuset-cpus`` args to keep containers off kernel-isolated RT cores.
+
+    Resolution order:
+      1. ``$AIRFIELD_CPUSET`` env var (``none``/``off`` disables)
+      2. ``cpuset_cpus:`` in the package's ``airfield.yaml``
+      3. ``cpuset_cpus:`` in the project's ``airfield.yaml``
+      4. Automatic Linux detection: ``online - isolated`` from ``/sys/devices/system/cpu``
+         (disabled when ``AIRFIELD_RESPECT_ISOLATED_CPUS=0`` or when no CPUs are isolated)
+    """
+    if is_arm_mac() or is_apptainer_engine():
+        return []
+    engine = _container_engine_alias()
+    if engine not in {"docker", "podman"}:
+        return []
+
+    explicit = os.environ.get("AIRFIELD_CPUSET")
+    if explicit is not None:
+        explicit = explicit.strip()
+        if not explicit or explicit.lower() in _DISABLED_VALUES:
+            return []
+        return ["--cpuset-cpus", explicit]
+
+    pkg_cpuset = getattr(pkg, "cpuset_cpus", None) if pkg is not None else None
+    if isinstance(pkg_cpuset, str) and pkg_cpuset.strip():
+        val = pkg_cpuset.strip()
+        return [] if val.lower() in _DISABLED_VALUES else ["--cpuset-cpus", val]
+
+    proj_cpuset = _read_project_yaml_field(pkg_dir, "cpuset_cpus")
+    if proj_cpuset is not None:
+        return [] if proj_cpuset.lower() in _DISABLED_VALUES else ["--cpuset-cpus", proj_cpuset]
+
+    respect = (os.environ.get("AIRFIELD_RESPECT_ISOLATED_CPUS") or "").strip().lower()
+    if respect in _DISABLED_VALUES:
+        return []
+
+    try:
+        isolated_raw = (cpu_sysfs_dir / "isolated").read_text(encoding="utf-8").strip()
+        if not isolated_raw:
+            return []
+        online_raw = (cpu_sysfs_dir / "online").read_text(encoding="utf-8").strip()
+    except OSError:
+        return []
+
+    isolated = _parse_cpu_list(isolated_raw)
+    online = _parse_cpu_list(online_raw)
+    non_isolated = online - isolated
+    if not isolated or not non_isolated:
+        return []
+    return ["--cpuset-cpus", _format_cpu_list(non_isolated)]
+
+
+def fastdds_runtime_args(
+    pkg_dir: Path,
+    pkg: Optional[Package] = None,
+) -> Tuple[List[str], List[str]]:
+    """Return ``(mount_args, env_args)`` for a configured FastDDS XML profile.
+
+    Resolution order:
+      1. ``$AIRFIELD_FASTDDS_PROFILE`` env var (``none``/``off`` disables)
+      2. ``fastdds_profile:`` in the package's ``airfield.yaml`` (relative to ``pkg_dir``)
+      3. ``fastdds_profile:`` in the project's ``airfield.yaml`` (relative to project root)
+
+    Only ``FASTDDS_DEFAULT_PROFILES_FILE`` is exported (not the deprecated
+    ``FASTRTPS_DEFAULT_PROFILES_FILE``) so ROS 2 Kilted+ does not warn on startup.
+    """
+    raw_env = os.environ.get("AIRFIELD_FASTDDS_PROFILE")
+    raw_path: Optional[str] = None
+    base_dir: Path = pkg_dir
+
+    if raw_env is not None:
+        cleaned = raw_env.strip()
+        if not cleaned or cleaned.lower() in _DISABLED_VALUES:
+            return [], []
+        raw_path = cleaned
+        base_dir = Path.cwd()
+    else:
+        pkg_val = getattr(pkg, "fastdds_profile", None) if pkg is not None else None
+        if isinstance(pkg_val, str) and pkg_val.strip():
+            cleaned = pkg_val.strip()
+            if cleaned.lower() in _DISABLED_VALUES:
+                return [], []
+            raw_path = cleaned
+            base_dir = pkg_dir
+        else:
+            proj_val = _read_project_yaml_field(pkg_dir, "fastdds_profile")
+            if proj_val is not None:
+                if proj_val.lower() in _DISABLED_VALUES:
+                    return [], []
+                raw_path = proj_val
+                base_dir = find_project_root(pkg_dir) or pkg_dir
+
+    if not raw_path:
+        return [], []
+
+    expanded = os.path.expanduser(os.path.expandvars(raw_path))
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = (base_dir / candidate).resolve()
+    if not candidate.is_file():
+        print(f"[WARN] Skipping fastdds_profile '{raw_path}': file not found on host ({candidate})")
+        return [], []
+
+    return (
+        ["-v", f"{candidate}:{_FASTDDS_CONTAINER_PATH}:ro"],
+        ["-e", f"FASTDDS_DEFAULT_PROFILES_FILE={_FASTDDS_CONTAINER_PATH}"],
+    )
+
+
+def scrub_stale_fastdds_shm_ports(
+    shm_dir: Path = Path("/dev/shm"),
+    min_age_sec: float = 10.0,
+) -> int:
+    """Remove orphaned 0-byte FastDDS SHM port files left by killed containers.
+
+    A healthy FastDDS SHM port file (``/dev/shm/fastdds_portNNNN``) is populated
+    to ~52 KB immediately on creation. If a container is SIGKILL'd mid-init, a
+    0-byte port file + stale semaphore can remain and block every subsequent
+    FastDDS participant that tries to claim that port. Only strictly numeric
+    ``fastdds_port[0-9]+`` files (never ``*_el`` lock files) that are 0 bytes
+    and older than ``min_age_sec`` are removed.
+    """
+    opt = (os.environ.get("AIRFIELD_SCRUB_FASTDDS_SHM") or "").strip().lower()
+    if opt in _DISABLED_VALUES:
+        return 0
+    if not shm_dir.is_dir():
+        return 0
+
+    now = time.time()
+    removed = 0
+    try:
+        entries = list(shm_dir.iterdir())
+    except OSError:
+        return 0
+
+    for entry in entries:
+        name = entry.name
+        if not _FASTDDS_PORT_SHM_RE.match(name):
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size != 0 or (now - st.st_mtime) <= min_age_sec:
+            continue
+        try:
+            entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+        mutex_path = shm_dir / f"sem.{name}_mutex"
+        try:
+            mutex_path.unlink()
+        except OSError:
+            pass
+    return removed
 
 
 def build_apptainer_exec_cmd(
