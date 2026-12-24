@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 import typer
 import yaml
 
-from airfield.config import AIRFIELD_CONFIG, AIRFIELD_LOCAL_CONFIG, _load_yaml, dependencies_dir, dependency_search_paths, find_project_root, packages_dir, require_package_root, is_arm_mac
+from airfield.config import AIRFIELD_CONFIG, AIRFIELD_LOCAL_CONFIG, _load_yaml, dependencies_dir, dependency_search_paths, find_project_root, packages_dir, require_package_root, is_arm64, is_arm_mac
 from airfield.ros_distros import SUPPORTED_ROS_DISTROS
 from airfield.runtime import (
     apptainer_binary,
@@ -410,22 +410,37 @@ def resolve_package_context(
     return pkg_dir, pkg, plan.dependencies, source_root
 
 
-def _apply_project_base_image_defaults(pkg: Package, pkg_dir: Path) -> None:
-    """Inherit the project's ``base_image`` and ``pull_base_image`` defaults.
+def _apply_project_base_image_defaults(
+    pkg: Package, pkg_dir: Path, target_device: Optional[str] = None
+) -> None:
+    """Resolve ``base_image`` and ``pull_base_image`` for ``target_device``,
+    inheriting the project's defaults when the package leaves them unset.
 
-    Lets a whole project pin one base image (e.g. a custom L4T image) in a single
-    place — the project's ``airfield.yaml`` — instead of repeating it in every
-    package's ``airfield.yaml``. An explicit per-package value still wins; a
-    standalone package (no enclosing project) is unaffected and falls back to
-    the ROS/ubuntu default as before.
+    Both ``base_image`` and ``pull_base_image`` may be either a single value
+    (applied to every architecture) or a per-architecture mapping (e.g.
+    ``{arm64: "roboracer/l4t-jazzy:r39.2.1"}``). When a mapping omits the
+    active architecture, resolution falls through to the next layer (package
+    -> project -> ROS/ubuntu default, and pull=True).
 
     ``pull_base_image`` describes the project's base image, so it is inherited
-    only by packages that don't set their own ``base_image``. A package that
-    names a different image keeps the default (pull) unless it opts out itself;
-    otherwise a project whose own base is local-only would silently stop
-    refreshing that package's registry image.
+    only by packages that don't set their own ``base_image`` for the active
+    architecture. A package that names a different image keeps the default
+    (pull) unless it opts out itself; otherwise a project whose own base is
+    local-only would silently stop refreshing that package's registry image.
     """
-    from pydantic import TypeAdapter, ValidationError
+    from airfield.models import (
+        parse_arch_base_image,
+        parse_arch_pull_base_image,
+        resolve_arch_base_image,
+        resolve_arch_pull_base_image,
+    )
+
+    arch = target_device if target_device is not None else ("arm64" if is_arm64() else "x86_64")
+
+    pkg_base = resolve_arch_base_image(pkg.base_image, arch)
+    pkg_pull = resolve_arch_pull_base_image(pkg.pull_base_image, arch)
+    pkg.base_image = pkg_base
+    pkg.pull_base_image = pkg_pull
 
     if pkg.base_image:
         return
@@ -439,17 +454,22 @@ def _apply_project_base_image_defaults(pkg: Package, pkg_dir: Path) -> None:
         data = yaml.safe_load(proj_cfg.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError:
         return
-    default_base = data.get("base_image")
-    if isinstance(default_base, str) and default_base.strip():
-        pkg.base_image = default_base.strip()
+    if data.get("base_image") is not None:
+        try:
+            proj_base_cfg = parse_arch_base_image(data["base_image"], source=str(proj_cfg))
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc))
+        resolved_proj_base = resolve_arch_base_image(proj_base_cfg, arch)
+        if resolved_proj_base:
+            pkg.base_image = resolved_proj_base
     if pkg.pull_base_image is None and data.get("pull_base_image") is not None:
         try:
-            pkg.pull_base_image = TypeAdapter(bool).validate_python(data["pull_base_image"])
-        except ValidationError:
-            raise typer.BadParameter(
-                f"pull_base_image in {proj_cfg} must be true or false "
-                f"(got {data['pull_base_image']!r})"
+            proj_pull_cfg = parse_arch_pull_base_image(
+                data["pull_base_image"], source=str(proj_cfg)
             )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc))
+        pkg.pull_base_image = resolve_arch_pull_base_image(proj_pull_cfg, arch)
 
 
 def image_registry(pkg_dir: Path) -> Optional[str]:
@@ -663,7 +683,7 @@ def build_package_image(
     for note in pkg._resolution_notes:
         print(f"[WARN] {note}")
     _apply_locked_dependency_versions(pkg)
-    _apply_project_base_image_defaults(pkg, pkg_dir)
+    _apply_project_base_image_defaults(pkg, pkg_dir, target_device=target_device)
     _validate_and_configure_host_dependencies(pkg, deps)
 
     builder = Builder(package=pkg, dependencies=deps, target_device=target_device)

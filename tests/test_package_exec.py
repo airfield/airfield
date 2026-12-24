@@ -304,6 +304,170 @@ def test_build_package_image_skips_pull_for_project_local_base(tmp_path, mocker,
     assert "--pull" in progress.call_args[1]["cmd"]
 
 
+# --- per-architecture base_image / pull_base_image ------------------------
+
+def _write_arch_project(tmp_path, proj_yaml: str, pkg_yaml: str = "kind: package\nname: p\nros_distro: jazzy\n"):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "airfield.yaml").write_text(proj_yaml, encoding="utf-8")
+    pkg_dir = tmp_path / "packages" / "p"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "airfield.yaml").write_text(pkg_yaml, encoding="utf-8")
+    return pkg_dir
+
+
+@pytest.mark.parametrize("arch,expected_base,expected_pull", [
+    ("arm64", "roboracer/l4t-jazzy:r39.2.1", False),
+    ("aarch64", "roboracer/l4t-jazzy:r39.2.1", False),
+    ("x86_64", None, None),
+    ("amd64", None, None),
+])
+def test_project_per_arch_base_image_and_pull(tmp_path, arch, expected_base, expected_pull):
+    """The multi-arch roboracer case: pin the Jetson L4T base only on arm64 so
+    x86_64 lab machines automatically fall back to the ROS distro default."""
+    from airfield.cli.package_exec import _apply_project_base_image_defaults
+
+    pkg_dir = _write_arch_project(
+        tmp_path,
+        (
+            "kind: project\n"
+            "name: roboracer_ws\n"
+            "ros_distro: jazzy\n"
+            "base_image:\n"
+            "  arm64: roboracer/l4t-jazzy:r39.2.1\n"
+            "pull_base_image:\n"
+            "  arm64: false\n"
+        ),
+    )
+    pkg = Package.load(pkg_dir / "airfield.yaml")
+    _apply_project_base_image_defaults(pkg, pkg_dir, target_device=arch)
+    assert pkg.base_image == expected_base
+    assert pkg.pull_base_image is expected_pull
+
+
+def test_project_per_arch_base_image_with_default_fallback(tmp_path):
+    from airfield.cli.package_exec import _apply_project_base_image_defaults
+
+    pkg_dir = _write_arch_project(
+        tmp_path,
+        (
+            "kind: project\n"
+            "name: proj\n"
+            "base_image:\n"
+            "  arm64: custom/jetson:1\n"
+            "  default: custom/generic:1\n"
+            "pull_base_image:\n"
+            "  arm64: false\n"
+            "  default: true\n"
+        ),
+    )
+    pkg_arm = Package.load(pkg_dir / "airfield.yaml")
+    _apply_project_base_image_defaults(pkg_arm, pkg_dir, target_device="arm64")
+    assert pkg_arm.base_image == "custom/jetson:1"
+    assert pkg_arm.pull_base_image is False
+
+    pkg_x86 = Package.load(pkg_dir / "airfield.yaml")
+    _apply_project_base_image_defaults(pkg_x86, pkg_dir, target_device="x86_64")
+    assert pkg_x86.base_image == "custom/generic:1"
+    assert pkg_x86.pull_base_image is True
+
+
+def test_package_per_arch_base_image_overrides_only_listed_arch(tmp_path):
+    """A package that overrides base_image for x86_64 still inherits the
+    project's arm64 base_image and pull_base_image when built on arm64."""
+    from airfield.cli.package_exec import _apply_project_base_image_defaults
+
+    pkg_dir = _write_arch_project(
+        tmp_path,
+        (
+            "kind: project\n"
+            "name: proj\n"
+            "base_image:\n"
+            "  arm64: roboracer/l4t-jazzy:r39.2.1\n"
+            "pull_base_image:\n"
+            "  arm64: false\n"
+        ),
+        (
+            "kind: package\n"
+            "name: p\n"
+            "ros_distro: jazzy\n"
+            "base_image:\n"
+            "  x86_64: nvidia/cuda:12.4-base-ubuntu24.04\n"
+        ),
+    )
+    pkg_x86 = Package.load(pkg_dir / "airfield.yaml")
+    _apply_project_base_image_defaults(pkg_x86, pkg_dir, target_device="x86_64")
+    assert pkg_x86.base_image == "nvidia/cuda:12.4-base-ubuntu24.04"
+    assert pkg_x86.pull_base_image is None
+
+    pkg_arm = Package.load(pkg_dir / "airfield.yaml")
+    _apply_project_base_image_defaults(pkg_arm, pkg_dir, target_device="arm64")
+    assert pkg_arm.base_image == "roboracer/l4t-jazzy:r39.2.1"
+    assert pkg_arm.pull_base_image is False
+
+
+def test_invalid_per_arch_base_image_keys_rejected(tmp_path):
+    import typer
+    from pydantic import ValidationError
+    from airfield.cli.package_exec import _apply_project_base_image_defaults
+
+    pkg_dir = _write_arch_project(
+        tmp_path / "bad_proj",
+        "kind: project\nname: proj\nbase_image:\n  arm65: foo:1\n",
+    )
+    with pytest.raises(typer.BadParameter, match="unknown architecture key"):
+        _apply_project_base_image_defaults(Package.load(pkg_dir / "airfield.yaml"), pkg_dir, target_device="arm64")
+
+    pkg_dir2 = _write_arch_project(
+        tmp_path / "dup_pkg",
+        "kind: project\nname: proj\n",
+        "kind: package\nname: p\nbase_image:\n  arm64: a:1\n  aarch64: b:2\n",
+    )
+    with pytest.raises(ValidationError, match="more than once"):
+        Package.load(pkg_dir2 / "airfield.yaml")
+
+
+def test_build_package_image_resolves_per_arch_base_end_to_end(tmp_path, mocker, monkeypatch, capsys):
+    """End-to-end: same project builds with roboracer/l4t-jazzy (no --pull) on
+    arm64 and osrf/ros:jazzy-desktop (with --pull) on x86_64."""
+    from airfield.cli.package_exec import build_package_image
+
+    monkeypatch.delenv("AIRFIELD_NO_PULL", raising=False)
+    mocker.patch("airfield.builder.is_arm_mac", return_value=False)
+    mocker.patch("airfield.builder.subprocess.run").return_value.returncode = 0
+    progress = mocker.patch("airfield.builder.run_build_with_progress")
+    progress.return_value = mocker.Mock(returncode=0)
+    mocker.patch("airfield.cli.package_exec._validate_and_configure_host_dependencies")
+
+    pkg_dir = _write_arch_project(
+        tmp_path,
+        (
+            "kind: project\n"
+            "name: roboracer_ws\n"
+            "ros_distro: jazzy\n"
+            "base_image:\n"
+            "  arm64: roboracer/l4t-jazzy:r39.2.1\n"
+            "pull_base_image:\n"
+            "  arm64: false\n"
+        ),
+    )
+
+    arm_pkg = Package.load(pkg_dir / "airfield.yaml")
+    build_package_image(pkg_dir, arm_pkg, [], target_device="arm64")
+    arm_cmd = progress.call_args[1]["cmd"]
+    arm_out = capsys.readouterr().out
+    assert arm_pkg.base_image == "roboracer/l4t-jazzy:r39.2.1"
+    assert "--pull" not in arm_cmd
+    assert "base_image=roboracer/l4t-jazzy:r39.2.1" in arm_out
+
+    x86_pkg = Package.load(pkg_dir / "airfield.yaml")
+    build_package_image(pkg_dir, x86_pkg, [], target_device="x86_64")
+    x86_cmd = progress.call_args[1]["cmd"]
+    x86_out = capsys.readouterr().out
+    assert x86_pkg.base_image is None
+    assert "--pull" in x86_cmd
+    assert "base_image=osrf/ros:jazzy-desktop" in x86_out
+
+
 def test_run_container_foreground_stops_container_on_sighup(mocker):
     """SIGHUP (tmux kill-server / terminal close) must docker-stop the named
     container instead of orphaning it."""

@@ -314,3 +314,22 @@ def test_airfield_cli_installs_into_isolated_venv_with_ignore_installed_fallback
     assert "/opt/airfield/venv/bin/python -m pip install" in dockerfile
     assert "ln -sf /opt/airfield/venv/bin/airfield /usr/local/bin/airfield" in dockerfile
     assert "--ignore-installed /opt/airfield/project" in dockerfile
+
+
+def test_builder_resolves_per_arch_base_image_and_pull_directly(mocker, capsys, monkeypatch):
+    """Builder itself resolves mapping base_image and pull_base_image when
+    instantiated directly without _apply_project_base_image_defaults."""
+    monkeypatch.delenv("AIRFIELD_NO_PULL", raising=False)
+    pkg = Package(
+        name="p",
+        ros_distro="jazzy",
+        base_image={"arm64": "roboracer/l4t-jazzy:r39.2.1"},
+        pull_base_image={"arm64": False},
+    )
+    arm_builder = Builder(package=pkg, dependencies=[], target_device="arm64")
+    assert arm_builder.base_image == "roboracer/l4t-jazzy:r39.2.1"
+    assert arm_builder._resolve_pull() == (False, "pull_base_image: false")
+
+    x86_builder = Builder(package=pkg, dependencies=[], target_device="x86_64")
+    assert x86_builder.base_image == "osrf/ros:jazzy-desktop"
+    assert x86_builder._resolve_pull() == (True, "")

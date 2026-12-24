@@ -252,11 +252,20 @@ def _print_package_status(package_root: Path, project_root: Optional[Path], targ
     if not isinstance(dependencies, list):
         dependencies = []
 
+    from airfield.models import resolve_arch_base_image
+
+    effective_base = resolve_arch_base_image(package.get("base_image"), target_device)
+    if effective_base is None and project_root is not None:
+        proj_cfg = project_root / AIRFIELD_CONFIG
+        proj_data = _load_yaml(proj_cfg) if proj_cfg.exists() else None
+        if isinstance(proj_data, dict):
+            effective_base = resolve_arch_base_image(proj_data.get("base_image"), target_device)
+
     console.print(f"manifest: {manifest_path.name}")
     console.print(f"name: {package_name}")
     console.print(f"kind: {package.get('kind', 'package')}")
     console.print(f"ros_distro: {package.get('ros_distro') or 'none'}")
-    console.print(f"base_image: {package.get('base_image') or 'default'}")
+    console.print(f"base_image: {effective_base or 'default'}")
     console.print(f"source_path: {source_path}")
     console.print(f"source_exists: {'yes' if source_root.exists() else 'no'}")
     if project_root is not None:

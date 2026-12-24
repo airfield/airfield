@@ -106,7 +106,8 @@ skip_dependencies:      # optional: package.xml entries to leave out of the imag
   - some_unreleased_pkg
 source_path: src        # default: src. Use "." when the package root is the ROS package
 ros_distro: jazzy       # noetic | humble | jazzy | kilted | rolling
-base_image: osrf/ros:jazzy-desktop   # optional override
+base_image: osrf/ros:jazzy-desktop   # optional string or {arm64, x86_64, default} map
+pull_base_image: true                # optional bool or {arm64, x86_64, default} map
 colcon_args: --cmake-args -DCMAKE_BUILD_TYPE=Release   # optional
 default_workdir: .      # optional, relative to the mounted source
 devices:                # optional host devices
@@ -118,11 +119,15 @@ run:                    # named launch targets
   joystick: ros2 run joystick joystick_node
 ```
 
-Base image precedence: package `base_image`, then project `base_image`, then
-the ROS distro's default image for the target architecture (a desktop image
-on `x86_64`, the official `ros-base` image on `arm64`). A package with no
-`ros_distro` builds from plain `ubuntu:24.04` and skips the ROS toolchain and
-the first-run colcon build; this is the shape of config-only tool packages.
+Base image precedence (evaluated per target architecture): package
+`base_image`, then project `base_image`, then the ROS distro's default image
+for the target architecture (a desktop image on `x86_64`, the official
+`ros-base` image on `arm64`). Both `base_image` and `pull_base_image` accept
+either a single value or a per-architecture mapping (`arm64` / `x86_64` /
+`default`); when a mapping omits the active architecture, resolution falls
+through to the next layer. A package with no `ros_distro` builds from plain
+`ubuntu:24.04` and skips the ROS toolchain and the first-run colcon build; this
+is the shape of config-only tool packages.
 
 A base image has to be Debian or Ubuntu based, because the build installs with
 apt. The `airfield` command inside an image needs Python 3.10 or newer: on a

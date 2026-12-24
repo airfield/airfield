@@ -1,10 +1,137 @@
 import re
 import yaml
 from pathlib import Path
-from typing import Dict, List, Optional, Union
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from typing import Any, Dict, List, Optional, Union
+from pydantic import BaseModel, Field, PrivateAttr, TypeAdapter, ValidationError, field_validator
 
 from airfield.ros_distros import ROS_DISTROS, SUPPORTED_ROS_DISTROS  # noqa: F401 (re-exported)
+
+
+_ARCH_KEY_ALIASES: Dict[str, str] = {
+    "arm64": "arm64",
+    "aarch64": "arm64",
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "default": "default",
+}
+
+
+def normalize_arch_key(arch: str) -> str:
+    """Normalize target architecture names (aarch64 -> arm64, amd64 -> x86_64)."""
+    cleaned = str(arch).strip().lower()
+    return _ARCH_KEY_ALIASES.get(cleaned, cleaned)
+
+
+def parse_arch_base_image(
+    raw: Any, source: str = "airfield.yaml"
+) -> Optional[Union[str, Dict[str, str]]]:
+    """Validate a scalar or per-architecture ``base_image`` config value."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw.strip() or None
+    if isinstance(raw, dict):
+        cleaned: Dict[str, str] = {}
+        for raw_key, raw_val in raw.items():
+            key_str = str(raw_key).strip().lower()
+            if key_str not in _ARCH_KEY_ALIASES:
+                raise ValueError(
+                    f"base_image in {source} has unknown architecture key {raw_key!r}; "
+                    "expected x86_64, arm64, or default"
+                )
+            norm_key = _ARCH_KEY_ALIASES[key_str]
+            if norm_key in cleaned:
+                raise ValueError(
+                    f"base_image in {source} defines architecture '{norm_key}' more than once"
+                )
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str):
+                raise ValueError(
+                    f"base_image.{raw_key} in {source} must be a string (got {raw_val!r})"
+                )
+            val = raw_val.strip()
+            if val:
+                cleaned[norm_key] = val
+        return cleaned or None
+    raise ValueError(
+        f"base_image in {source} must be a string or a mapping of architecture to image name "
+        f"(got {raw!r})"
+    )
+
+
+def parse_arch_pull_base_image(
+    raw: Any, source: str = "airfield.yaml"
+) -> Optional[Union[bool, Dict[str, bool]]]:
+    """Validate a scalar or per-architecture ``pull_base_image`` config value."""
+    if raw is None:
+        return None
+    bool_adapter = TypeAdapter(bool)
+    if isinstance(raw, dict):
+        cleaned: Dict[str, bool] = {}
+        for raw_key, raw_val in raw.items():
+            key_str = str(raw_key).strip().lower()
+            if key_str not in _ARCH_KEY_ALIASES:
+                raise ValueError(
+                    f"pull_base_image in {source} has unknown architecture key {raw_key!r}; "
+                    "expected x86_64, arm64, or default"
+                )
+            norm_key = _ARCH_KEY_ALIASES[key_str]
+            if norm_key in cleaned:
+                raise ValueError(
+                    f"pull_base_image in {source} defines architecture '{norm_key}' more than once"
+                )
+            if raw_val is None:
+                continue
+            try:
+                cleaned[norm_key] = bool_adapter.validate_python(raw_val)
+            except ValidationError:
+                raise ValueError(
+                    f"pull_base_image.{raw_key} in {source} must be true or false "
+                    f"(got {raw_val!r})"
+                )
+        return cleaned or None
+    try:
+        return bool_adapter.validate_python(raw)
+    except ValidationError:
+        raise ValueError(
+            f"pull_base_image in {source} must be true or false (got {raw!r})"
+        )
+
+
+def resolve_arch_base_image(
+    value: Optional[Union[str, Dict[str, str]]], target_device: str
+) -> Optional[str]:
+    """Pick the configured ``base_image`` for ``target_device``, or None."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, dict):
+        norm = normalize_arch_key(target_device)
+        normalized_map = {normalize_arch_key(k): v for k, v in value.items() if isinstance(v, str) and v.strip()}
+        chosen = normalized_map.get(norm)
+        if chosen is None:
+            chosen = normalized_map.get("default")
+        return chosen.strip() if isinstance(chosen, str) and chosen.strip() else None
+    return None
+
+
+def resolve_arch_pull_base_image(
+    value: Optional[Union[bool, Dict[str, bool]]], target_device: str
+) -> Optional[bool]:
+    """Pick the configured ``pull_base_image`` for ``target_device``, or None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        norm = normalize_arch_key(target_device)
+        normalized_map = {normalize_arch_key(k): v for k, v in value.items() if isinstance(v, bool)}
+        if norm in normalized_map:
+            return normalized_map[norm]
+        return normalized_map.get("default")
+    return None
 
 
 _DEP_SPEC_PATTERN = re.compile(r"^([A-Za-z0-9_.-]+)\s*(.*)$")
@@ -142,12 +269,13 @@ class Package(BaseModel):
     skip_dependencies: List[str] = Field(default_factory=list)
     source_path: str = "src"
     ros_distro: Optional[str] = None
-    base_image: Optional[str] = None
+    base_image: Optional[Union[str, Dict[str, str]]] = None
     # Whether `docker build` refreshes the base image from its registry
-    # (`--pull`). None = not set here: inherit the project's setting when this
-    # package inherits the project's base_image, else pull. Set false for a
-    # base image that is built locally and exists in no registry.
-    pull_base_image: Optional[bool] = None
+    # (`--pull`). Accepts either a boolean or a per-architecture mapping
+    # (e.g. `{arm64: false}`). None = not set here: inherit the project's
+    # setting when this package inherits the project's base_image, else pull.
+    # Set false for a base image that is built locally and exists in no registry.
+    pull_base_image: Optional[Union[bool, Dict[str, bool]]] = None
     # Extra args appended to the auto `colcon build` run by the container entry
     # wrapper, e.g. "--cmake-args -DCMAKE_BUILD_MODE=Hardware".
     colcon_args: Optional[str] = None
@@ -169,6 +297,16 @@ class Package(BaseModel):
     # entry that was ignored, a package.xml that could not be read), kept
     # until the image build prints them.
     _resolution_notes: List[str] = PrivateAttr(default_factory=list)
+
+    @field_validator("base_image", mode="before")
+    @classmethod
+    def _validate_base_image(cls, value: Any) -> Optional[Union[str, Dict[str, str]]]:
+        return parse_arch_base_image(value, source="package airfield.yaml")
+
+    @field_validator("pull_base_image", mode="before")
+    @classmethod
+    def _validate_pull_base_image(cls, value: Any) -> Optional[Union[bool, Dict[str, bool]]]:
+        return parse_arch_pull_base_image(value, source="package airfield.yaml")
 
     @classmethod
     def load(cls, path: Path) -> "Package":
@@ -193,10 +331,6 @@ class Package(BaseModel):
         ros_distro = data.get("ros_distro")
         if isinstance(ros_distro, str):
             data["ros_distro"] = ros_distro.strip().lower() or None
-
-        base_image = data.get("base_image")
-        if isinstance(base_image, str):
-            data["base_image"] = base_image.strip() or None
 
         colcon_args = data.get("colcon_args")
         if isinstance(colcon_args, str):

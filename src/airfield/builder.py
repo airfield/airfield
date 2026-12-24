@@ -11,7 +11,13 @@ from typing import Dict, List, Optional, Tuple
 
 from pydantic import TypeAdapter, ValidationError
 
-from airfield.models import Dependency, Package, ROS_DISTROS
+from airfield.models import (
+    Dependency,
+    Package,
+    ROS_DISTROS,
+    resolve_arch_base_image,
+    resolve_arch_pull_base_image,
+)
 from airfield.build_progress import run_build_with_progress, with_plain_progress
 from airfield.docker_cache import get_cache_optimization_comment
 from airfield.config import GUIDE_DIR, is_arm_mac
@@ -384,8 +390,9 @@ class Builder:
         return ros_distro
 
     def _resolve_base_image(self) -> str:
-        if self.package.base_image:
-            return self.package.base_image
+        pkg_base = resolve_arch_base_image(self.package.base_image, self.target_device)
+        if pkg_base:
+            return pkg_base
         if self.ros_distro:
             distro = ROS_DISTROS[self.ros_distro]
             if self.target_device.strip().lower() in {"arm64", "aarch64"}:
@@ -410,7 +417,7 @@ class Builder:
                 print(f"[WARN] Ignoring AIRFIELD_NO_PULL={raw!r}: expected 1/0, true/false or yes/no.")
             else:
                 return (not no_pull, f"AIRFIELD_NO_PULL={raw}")
-        if self.package.pull_base_image is False:
+        if resolve_arch_pull_base_image(self.package.pull_base_image, self.target_device) is False:
             return (False, "pull_base_image: false")
         return (True, "")
 
