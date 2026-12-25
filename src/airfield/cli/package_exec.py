@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import platform
 import posixpath
@@ -1212,6 +1213,33 @@ def _is_jetson() -> bool:
     return Path("/etc/nv_tegra_release").exists()
 
 
+def _docker_has_nvidia_runtime() -> bool:
+    """Return True when Docker reports the `nvidia` OCI runtime as registered.
+
+    When Docker's default runtime is `runc` (the default from
+    `nvidia-ctk runtime configure --runtime=docker`), `--gpus all` alone uses
+    the legacy prestart hook and omits `/etc/vulkan/icd.d/nvidia_icd.json`
+    even with `NVIDIA_DRIVER_CAPABILITIES=graphics,...`. Selecting
+    `--runtime nvidia` routes through `nvidia-container-runtime`, injecting
+    Vulkan ICD, EGL/GLX, and CUDA libraries together.
+    """
+    try:
+        proc = subprocess.run(
+            ["docker", "info", "--format", "{{json .Runtimes}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            runtimes = json.loads(proc.stdout.strip())
+            if isinstance(runtimes, dict) and "nvidia" in runtimes:
+                return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return False
+
+
 def gpu_runtime_args() -> List[str]:
     install_target = (os.environ.get("AIRFIELD_TORCH_INSTALL_TARGET") or os.environ.get("TORCH_INSTALL_TARGET") or "").strip().lower()
     # On Jetson the nvidia runtime is required for BASIC hardware access —
@@ -1226,18 +1254,30 @@ def gpu_runtime_args() -> List[str]:
     if engine in {"apptainer", "singularity"}:
         return ["--nv"]
 
-    # On Jetson/L4T, EGL and the Tegra GStreamer plugins (e.g. nvarguscamerasrc)
-    # are only mounted into the container when the 'graphics'/'video'/'display'
-    # driver capabilities are requested; 'compute,utility' alone leaves
-    # libEGL.so.1 missing and CSI camera capture fails.
-    driver_caps = "all" if _is_jetson() else "compute,utility"
+    # Jetson/L4T requests 'all' so EGL and Tegra GStreamer plugins
+    # (e.g. nvarguscamerasrc) are mounted alongside CUDA. Non-Jetson hosts
+    # request 'graphics,compute,utility' so Vulkan ICD, EGL/OpenGL, CUDA, and
+    # nvidia-smi all work inside the container without dropping graphics-only
+    # workloads (wgpu, headless Vulkan). Respect explicit caller overrides.
+    explicit_caps = (
+        os.environ.get("AIRFIELD_NVIDIA_DRIVER_CAPABILITIES")
+        or os.environ.get("NVIDIA_DRIVER_CAPABILITIES")
+        or ""
+    ).strip()
+    if explicit_caps:
+        driver_caps = explicit_caps
+    elif _is_jetson():
+        driver_caps = "all"
+    else:
+        driver_caps = "graphics,compute,utility"
+    visible_devices = (os.environ.get("NVIDIA_VISIBLE_DEVICES") or "").strip() or "all"
     args: List[str] = [
-        "-e", "NVIDIA_VISIBLE_DEVICES=all",
+        "-e", f"NVIDIA_VISIBLE_DEVICES={visible_devices}",
         "-e", f"NVIDIA_DRIVER_CAPABILITIES={driver_caps}",
     ]
 
     if engine == "docker":
-        if _is_jetson():
+        if _is_jetson() or _docker_has_nvidia_runtime():
             args.extend(["--runtime", "nvidia"])
         else:
             args.extend(["--gpus", "all"])
