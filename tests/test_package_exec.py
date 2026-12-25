@@ -559,7 +559,13 @@ class TestGpuRuntimeArgs:
     so basic Jetson hardware access cannot hinge on a torch env var."""
 
     def _clear_torch_env(self, monkeypatch):
-        for var in ("AIRFIELD_TORCH_INSTALL_TARGET", "TORCH_INSTALL_TARGET"):
+        for var in (
+            "AIRFIELD_TORCH_INSTALL_TARGET",
+            "TORCH_INSTALL_TARGET",
+            "AIRFIELD_NVIDIA_DRIVER_CAPABILITIES",
+            "NVIDIA_DRIVER_CAPABILITIES",
+            "NVIDIA_VISIBLE_DEVICES",
+        ):
             monkeypatch.delenv(var, raising=False)
 
     def test_non_jetson_without_env_returns_nothing(self, mocker, monkeypatch):
@@ -580,19 +586,89 @@ class TestGpuRuntimeArgs:
         assert "--runtime" in args
         assert "nvidia" in args
         assert "NVIDIA_DRIVER_CAPABILITIES=all" in args
+        assert "NVIDIA_VISIBLE_DEVICES=all" in args
 
     def test_non_jetson_gpu_env_opts_in(self, mocker, monkeypatch):
         from airfield.cli import package_exec
         self._clear_torch_env(monkeypatch)
         monkeypatch.setenv("TORCH_INSTALL_TARGET", "gpu")
         mocker.patch("airfield.cli.package_exec._is_jetson", return_value=False)
+        mocker.patch("airfield.cli.package_exec._docker_has_nvidia_runtime", return_value=False)
         mocker.patch(
             "airfield.cli.package_exec._container_engine_alias",
             return_value="docker",
         )
         args = package_exec.gpu_runtime_args()
         assert "--gpus" in args
+        assert "all" in args
+        assert "NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility" in args
+        assert "NVIDIA_VISIBLE_DEVICES=all" in args
+
+    def test_non_jetson_prefers_nvidia_runtime_when_registered(self, mocker, monkeypatch):
+        from airfield.cli import package_exec
+        self._clear_torch_env(monkeypatch)
+        monkeypatch.setenv("TORCH_INSTALL_TARGET", "gpu")
+        mocker.patch("airfield.cli.package_exec._is_jetson", return_value=False)
+        mocker.patch("airfield.cli.package_exec._docker_has_nvidia_runtime", return_value=True)
+        mocker.patch(
+            "airfield.cli.package_exec._container_engine_alias",
+            return_value="docker",
+        )
+        args = package_exec.gpu_runtime_args()
+        assert "--runtime" in args
+        assert "nvidia" in args
+        assert "--gpus" not in args
+        assert "NVIDIA_DRIVER_CAPABILITIES=graphics,compute,utility" in args
+        assert "NVIDIA_VISIBLE_DEVICES=all" in args
+
+    def test_nvidia_driver_capabilities_and_visible_devices_env_overrides(self, mocker, monkeypatch):
+        from airfield.cli import package_exec
+        self._clear_torch_env(monkeypatch)
+        monkeypatch.setenv("TORCH_INSTALL_TARGET", "gpu")
+        monkeypatch.setenv("NVIDIA_DRIVER_CAPABILITIES", "compute,utility")
+        monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "0,1")
+        mocker.patch("airfield.cli.package_exec._is_jetson", return_value=False)
+        mocker.patch("airfield.cli.package_exec._docker_has_nvidia_runtime", return_value=True)
+        mocker.patch(
+            "airfield.cli.package_exec._container_engine_alias",
+            return_value="docker",
+        )
+        args = package_exec.gpu_runtime_args()
         assert "NVIDIA_DRIVER_CAPABILITIES=compute,utility" in args
+        assert "NVIDIA_VISIBLE_DEVICES=0,1" in args
+
+        monkeypatch.setenv("AIRFIELD_NVIDIA_DRIVER_CAPABILITIES", "all")
+        args = package_exec.gpu_runtime_args()
+        assert "NVIDIA_DRIVER_CAPABILITIES=all" in args
+
+    def test_docker_has_nvidia_runtime_parsing(self, mocker):
+        import subprocess
+        from airfield.cli import package_exec
+
+        mock_run = mocker.patch("airfield.cli.package_exec.subprocess.run")
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"runc": {}, "nvidia": {"path": "nvidia-container-runtime"}}\n', stderr=""
+        )
+        assert package_exec._docker_has_nvidia_runtime() is True
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout='{"runc": {}}\n', stderr=""
+        )
+        assert package_exec._docker_has_nvidia_runtime() is False
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="docker daemon unavailable"
+        )
+        assert package_exec._docker_has_nvidia_runtime() is False
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="not-json", stderr=""
+        )
+        assert package_exec._docker_has_nvidia_runtime() is False
+
+        mock_run.side_effect = OSError("docker not found")
+        assert package_exec._docker_has_nvidia_runtime() is False
 
 
 def test_configured_file_mounts_are_allowed(temp_workspace):
